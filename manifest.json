@@ -1,0 +1,10 @@
+{
+    "display_name": "📦 테마 보관함 & 프리셋 점검",
+    "loading_order": 1000,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "author": "personal",
+    "version": "1.0.0",
+    "auto_update": false
+}
