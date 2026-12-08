@@ -41,7 +41,7 @@
     const ctx = () => W.SillyTavern.getContext();
     const MODULE = 'theme_vault';
     const LOG = '[ThemeVault]';
-    const VERSION = '1.3.0';
+    const VERSION = '1.3.1';
 
     const INDEX_NAME = 'themevault-index.json';
     const INDEX_BAK_NAME = 'themevault-index.bak.json';
@@ -3463,7 +3463,11 @@ details > summary { cursor: pointer; padding: 4px 0; }
         } catch (e) { toast('error', errText(e), '정규식 정리 중단'); pcRedraw(); return; }
         if (!r) return;
         pcRedraw();
-        toast('success', `프리셋 ${r.presets}개에서 사본 ${r.removed}개 정리, 전역에 ${r.moved}개 추가`, '정규식 정리 완료');
+        const parts = [`프리셋 ${r.presets}개에서 겹치던 사본 ${r.removed}개를 지웠어요.`];
+        if (r.moved) parts.push(`전역 정규식에 ${r.moved}개를 새로 넣었어요.`);
+        else if (jobs.some(j => j.mode === 'global')) parts.push('전역에는 이미 같은 정규식이 있어서 새로 넣을 필요가 없었어요.');
+        parts.push('되돌리려면 "보관된 프리셋" 탭의 정리 전 사본을 복원하세요.');
+        toast('success', parts.join(' '), '정규식 정리 완료');
     }
 
     async function doPresetRestore(entries) {
