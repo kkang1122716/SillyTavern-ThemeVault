@@ -41,7 +41,7 @@
     const ctx = () => W.SillyTavern.getContext();
     const MODULE = 'theme_vault';
     const LOG = '[ThemeVault]';
-    const VERSION = '1.2.0';
+    const VERSION = '1.3.0';
 
     const INDEX_NAME = 'themevault-index.json';
     const INDEX_BAK_NAME = 'themevault-index.bak.json';
@@ -3667,6 +3667,7 @@ details > summary { cursor: pointer; padding: 4px 0; }
         ['K9', '테마를 보관하면 테마 목록에서 이름이 빠지므로, 다른 확장이 그 이름을 저장해 두었다면 그 확장은 테마를 찾지 못해요.'],
         ['K10', '꺼진 확장은 시작할 때 불러오지 않아서 로딩 시간에 영향이 없어요. 다만 그 확장 설정은 settings.json에 남아 있어요.'],
         ['K11', '확장 점검은 각 확장의 manifest·코드·README를 읽어 비교해요. 설정 칸·명령어·화면 id 충돌, 두 번 설치, 빠진 파일은 코드로 확인한 것이고, 기능 겹침은 설명 단어와 코드 특징으로 추정한 가능성이에요.'],
+        ['K13', 'Tavern Helper 스크립트는 전역(항상), 프리셋(그 프리셋을 쓸 때), 캐릭터(그 캐릭터를 열었을 때)에서 실행되고, 프리셋·캐릭터는 허용 목록에 있을 때만 실행돼요. 프리셋끼리·캐릭터끼리는 한 번에 하나만 실행돼요.'],
         ['K12', 'manifest의 requires는 Extras 서버 기능을 뜻해요. Extras는 더 이상 개발되지 않아서 따로 켜지 않았다면 그 확장은 동작하지 않아요.'],
     ];
 
@@ -4004,13 +4005,13 @@ details > summary { cursor: pointer; padding: 4px 0; }
         return JSON.stringify({ 범위: rep.scope === 'all' ? '전체 환경' : '이 확장 관련', 항목: items, 정상: ok, 환경: rep.env });
     }
 
-    function consultSystemPrompt(rep, extRep) {
+    function consultSystemPrompt(rep, extRep, thRep) {
         return [
             '너는 SillyTavern 확장 "테마 보관함"의 진단 상담 선생님이야.',
             '말투: 다정한 소아과 선생님처럼. 쉬운 말, 따뜻하게, 겁주지 않되 정직하게. 한국어 존댓말.',
             '규칙:',
             '1) 물어본 것에만 답한다. 보통 2~5문장.',
-            '2) 모든 답에 근거를 [근거: ID] 로 단다. 쓸 수 있는 근거는 아래 진단 항목(E·F), 확장 점검 항목(X, 있을 때만)과 사실(K)뿐이다.',
+            '2) 모든 답에 근거를 [근거: ID] 로 단다. 쓸 수 있는 근거는 아래 진단 항목(E·F), 확장 점검 항목(X), Tavern Helper 항목(T) (있을 때만)과 사실(K)뿐이다.',
             '2-1) 확장을 지워도 되는지는 확장 점검의 "꺼진확장판단"을 그대로 따른다. "가능성" 항목은 단정하지 말고 직접 확인을 권한다.',
             '3) 근거로 확인할 수 없으면 "지금 자료로는 확실히 말씀드리기 어려워요"라고 하고 추측하지 않는다.',
             '4) 제안은 선택이다. "확인됨" 항목에 근거한 확실한 것만, 필요할 때 한 가지를 "(선택) ..." 으로 덧붙인다. 불확실한 제안은 하지 않는다.',
@@ -4019,6 +4020,7 @@ details > summary { cursor: pointer; padding: 4px 0; }
             `사실: ${FACTS.map(([id, t]) => `${id} ${t}`).join(' ')}`,
             rep ? `진단: ${compactReport(rep)}` : '진단: (실행 안 함)',
             extRep ? `확장점검: ${compactExtReport(extRep)}` : '',
+            thRep ? `태번헬퍼: ${compactThReport(thRep)}` : '',
         ].filter(Boolean).join('\n');
     }
 
@@ -4587,11 +4589,269 @@ details > summary { cursor: pointer; padding: 4px 0; }
         downloadBlob(new W.Blob([L.join('\n')], { type: 'text/markdown' }), `extension-check-${stamp()}.md`);
     }
 
+    // ------------------------------------------------------------------
+    // Tavern Helper (JS-Slash-Runner) check (read-only)
+    //   Scripts live in three places and run only where allowed:
+    //     global    extension_settings.tavern_helper.script.scripts (if enabled.global)
+    //     preset    preset.extensions.tavern_helper.scripts (if preset name in enabled.presets, only the selected preset)
+    //     character data.extensions.tavern_helper.scripts (if avatar in enabled.characters, only the open character)
+    //   So global+preset or global+character copies can run twice; preset+preset cannot.
+    // ------------------------------------------------------------------
+    const thc = { report: null };
+
+    function thScriptList(tree, loc) {
+        const out = [];
+        for (const item of (Array.isArray(tree) ? tree : [])) {
+            if (!item || typeof item !== 'object') continue;
+            // old format: { type, value } wrappers
+            const it = item.value && typeof item.value === 'object' && !Array.isArray(item.value) ? { ...item.value, type: item.type } : item;
+            if (it.type === 'folder' || Array.isArray(it.scripts) || Array.isArray(item.value)) {
+                const kids = Array.isArray(it.scripts) ? it.scripts : Array.isArray(item.value) ? item.value : [];
+                const folderOn = it.enabled !== false;
+                for (const s of kids) if (s && typeof s === 'object') out.push(thScript(s, loc, String(it.name || '(폴더)'), folderOn));
+            } else {
+                out.push(thScript(it, loc, '', true));
+            }
+        }
+        return out;
+    }
+    function thScript(s, loc, folder, folderOn) {
+        const content = String(s.content ?? '');
+        const norm = content.replace(/\r\n?/g, '\n').trim();
+        const data = s.data && typeof s.data === 'object' ? s.data : {};
+        const urls = new Set();
+        for (const m of norm.matchAll(/\bimport\s+(?:[^'"`]*?\sfrom\s+)?['"`](https?:\/\/[^'"`]+)['"`]/g)) urls.add(m[1]);
+        for (const m of norm.matchAll(/\bimport\(\s*['"`](https?:\/\/[^'"`]+)['"`]\s*\)/g)) urls.add(m[1]);
+        for (const m of norm.matchAll(/getScript\(\s*['"`](https?:\/\/[^'"`]+)['"`]/g)) urls.add(m[1]);
+        for (const m of norm.matchAll(/<script[^>]+src=["'](https?:\/\/[^"']+)["']/gi)) urls.add(m[1]);
+        return {
+            loc, folder,
+            name: String(s.name || '(이름 없음)').slice(0, 120),
+            enabled: s.enabled === true && folderOn,
+            bytes: byteLen(content),
+            dataBytes: Object.keys(data).length ? byteLen(JSON.stringify(data)) : 0,
+            h: norm ? hashStr(norm) : '',
+            empty: !norm,
+            urls: Array.from(urls),
+            buttons: Array.isArray(s.button?.buttons) ? s.button.buttons.length : Array.isArray(s.buttons) ? s.buttons.length : 0,
+        };
+    }
+    // Package identity of a CDN URL without its version, e.g. jsdelivr gh/user/repo@1.2/dist/x.js -> gh/user/repo/dist/x.js
+    function thUrlBase(u) {
+        try {
+            const x = new URL(u);
+            return (x.host + x.pathname).replace(/@[^/]+/g, '').replace(/\/v?\d+(\.\d+){1,3}\//g, '/').toLowerCase();
+        } catch { return u; }
+    }
+
+    async function runTavernHelperCheck({ deep }, progress) {
+        const ext = ctx().extensionSettings || {};
+        const th = ext.tavern_helper;
+        const items = [];
+        const add = (o) => items.push(o);
+        const locs = [];
+        if (!th || typeof th !== 'object') {
+            const legacyOnly = ext.TavernHelper && typeof ext.TavernHelper === 'object';
+            return { at: now(), installed: false, legacyOnly, items: [], locs: [], scripts: [], sizes: null };
+        }
+        const en = th.script?.enabled || {};
+        const enabledPresets = new Set(Array.isArray(en.presets) ? en.presets.map(String) : []);
+        const enabledChars = new Set(Array.isArray(en.characters) ? en.characters.map(String) : []);
+        const globalOn = en.global !== false;
+
+        // where scripts are
+        const globalTree = th.script?.scripts ?? th.script?.scriptsRepository ?? [];
+        locs.push({ kind: 'global', label: '전역', key: 'global', runs: globalOn, scripts: thScriptList(globalTree, '전역') });
+
+        progress('프리셋 스크립트 읽는 중…');
+        let presetNames = [];
+        try {
+            const { list, selected } = getChatPresets();
+            presetNames = list.map(x => x.name);
+            for (const { name, preset } of list) {
+                const tree = preset?.extensions?.tavern_helper?.scripts;
+                if (!Array.isArray(tree) || !tree.length) continue;
+                locs.push({ kind: 'preset', label: `프리셋 "${name}"`, key: name, runs: enabledPresets.has(name), selected: name === selected,
+                    scripts: thScriptList(tree, `프리셋 "${name}"`), varBytes: byteLen(JSON.stringify(preset.extensions.tavern_helper.variables || {})) });
+            }
+        } catch (e) { add({ sec: 'note', level: 'info', certainty: 'confirmed', title: '프리셋을 읽지 못했어요', evidence: errText(e) }); }
+
+        progress('캐릭터 카드 스크립트 읽는 중…');
+        const chars = Array.isArray(ctx().characters) ? ctx().characters : [];
+        let shallow = 0, legacyChars = 0, readChars = 0;
+        const readChar = async (c) => {
+            let data = c?.data;
+            if ((c?.shallow || !data?.extensions) && deep) {
+                try { data = (await (await apiPost('/api/characters/get', { avatar_url: c.avatar }, 30000)).json())?.data; } catch { data = null; }
+            }
+            if (!data?.extensions) { shallow++; return; }
+            readChars++;
+            const x = data.extensions;
+            if (x.TavernHelper_scripts !== undefined || x.TavernHelper_characterScriptVariables !== undefined) legacyChars++;
+            let thx = x.tavern_helper;
+            if (Array.isArray(thx)) thx = Object.fromEntries(thx);
+            const tree = thx?.scripts ?? x.TavernHelper_scripts;
+            if (!Array.isArray(tree) || !tree.length) return;
+            locs.push({ kind: 'character', label: `캐릭터 "${c.name}"`, key: c.avatar, runs: enabledChars.has(String(c.avatar)),
+                scripts: thScriptList(tree, `캐릭터 "${c.name}"`), varBytes: byteLen(JSON.stringify(thx?.variables || {})) });
+        };
+        let k = 0;
+        await pool(chars, deep ? 4 : 50, async (c) => { await readChar(c); if (++k % 20 === 0) progress(`캐릭터 카드 ${k}/${chars.length}`); await breathe(); });
+
+        const scripts = locs.flatMap(l => l.scripts.map(s => ({ ...s, kind: l.kind, runsHere: l.runs, key: l.key })));
+        const live = (s) => s.enabled && s.runsHere;
+
+        // 1) The same code that can run twice (global + preset/character, or preset + character)
+        const byHash = new Map();
+        for (const s of scripts) if (s.h) { if (!byHash.has(s.h)) byHash.set(s.h, []); byHash.get(s.h).push(s); }
+        for (const list of byHash.values()) {
+            if (list.length < 2) continue;
+            const kinds = new Set(list.filter(live).map(s => s.kind));
+            const liveCnt = list.filter(live).length;
+            const sameLoc = new Map();
+            for (const s of list) sameLoc.set(s.loc, (sameLoc.get(s.loc) || 0) + 1);
+            const inOne = Array.from(sameLoc).filter(([, n]) => n > 1);
+            const twice = (kinds.has('global') && (kinds.has('preset') || kinds.has('character'))) || (kinds.has('preset') && kinds.has('character')) || inOne.some(([loc]) => list.filter(s => s.loc === loc).filter(live).length > 1);
+            add({ sec: twice ? 'twice' : 'dupstore', level: twice ? 'mid' : 'info', certainty: 'confirmed',
+                title: `"${list[0].name}" 똑같은 코드가 ${list.length}곳에 있어요${twice ? ' (같이 실행될 수 있음)' : ''}`,
+                evidence: list.map(s => `${s.loc}${s.folder ? `/${s.folder}` : ''}${live(s) ? ' [실행]' : s.enabled ? ' [켜짐·허용 안 됨]' : ' [꺼짐]'}`).join(' · '),
+                detail: twice
+                    ? `켜진 사본 ${liveCnt}개가 함께 실행될 수 있어요. 버튼이 두 번 생기거나, 같은 처리가 두 번 일어날 수 있어요. 전역에 두었다면 프리셋·캐릭터 쪽 사본은 끄거나 지우세요.`
+                    : '한 번에 하나만 실행되는 곳들(프리셋끼리, 캐릭터끼리)이라 같이 실행되진 않아요. 저장 공간만 중복이에요.',
+                bytes: list[0].bytes * (list.length - 1) });
+        }
+
+        // 2) Same library loaded from a URL by several scripts (often a framework like MVU)
+        const byUrl = new Map();
+        for (const s of scripts) for (const u of s.urls) { const b = thUrlBase(u); if (!byUrl.has(b)) byUrl.set(b, []); byUrl.get(b).push({ s, u }); }
+        for (const [, refs] of byUrl) {
+            const liveRefs = refs.filter(r => live(r.s));
+            const kinds = new Set(liveRefs.map(r => r.s.kind));
+            const versions = uniq(refs.map(r => r.u));
+            const together = liveRefs.length > 1 && ((kinds.has('global') && kinds.size > 1) || (kinds.has('preset') && kinds.has('character')) || liveRefs.filter(r => r.s.kind === 'global').length > 1);
+            if (!together && versions.length < 2) continue;
+            add({ sec: 'lib', level: together ? 'mid' : 'info', certainty: 'confirmed',
+                title: `같은 외부 라이브러리를 ${refs.length}개 스크립트가 불러와요${versions.length > 1 ? ` (버전 ${versions.length}가지)` : ''}`,
+                evidence: `${versions.slice(0, 3).join(' | ')}${versions.length > 3 ? ' …' : ''} ← ${refs.map(r => `${r.s.loc}/${r.s.name}`).slice(0, 8).join(', ')}`,
+                detail: together
+                    ? '같이 실행되는 스크립트들이 같은 라이브러리를 각자 불러와요. 버전이 다르면 서로 덮어써서 오류가 날 수 있어요. 한 곳(보통 전역)에서만 불러오게 하는 게 안전해요.'
+                    : '같이 실행되진 않지만 버전이 갈려 있어요. 최신 버전으로 맞추면 관리가 쉬워요.' });
+        }
+
+        // 3) Same name, different code (versions split)
+        const byName = new Map();
+        for (const s of scripts) { const n = normalizeName(s.name); if (!n) continue; if (!byName.has(n)) byName.set(n, []); byName.get(n).push(s); }
+        for (const list of byName.values()) {
+            const hs = uniq(list.map(s => s.h).filter(Boolean));
+            if (hs.length < 2) continue;
+            add({ sec: 'versions', level: 'info', certainty: 'possible', title: `"${list[0].name}" 이름은 같은데 코드가 ${hs.length}가지예요`,
+                evidence: list.map(s => `${s.loc} ${fmtBytes(s.bytes)}${live(s) ? ' [실행]' : ''}`).join(' · '),
+                detail: '버전이 갈린 사본일 수 있어요. 어느 쪽이 최신인지 확인하고 하나로 맞추세요.' });
+        }
+
+        // 4) Things that only take space
+        const off = scripts.filter(s => !s.enabled && !s.empty);
+        const blocked = scripts.filter(s => s.enabled && !s.runsHere);
+        const empty = scripts.filter(s => s.empty);
+        const bigData = scripts.filter(s => s.dataBytes > 30000).sort((a, b) => b.dataBytes - a.dataBytes);
+        if (off.length) add({ sec: 'unused', level: 'info', certainty: 'confirmed', title: `꺼진 스크립트 ${off.length}개 (${fmtBytes(off.reduce((a, s) => a + s.bytes + s.dataBytes, 0))})`,
+            evidence: off.slice(0, 15).map(s => `${s.loc}/${s.name}`).join(', ') + (off.length > 15 ? ' …' : ''), detail: '안 쓰는 거라면 Tavern Helper 스크립트 창에서 지워도 돼요. 전역 스크립트는 설정 파일(settings.json) 크기에 그대로 들어가요.' });
+        if (blocked.length) add({ sec: 'unused', level: 'info', certainty: 'confirmed', title: `켜져 있지만 허용 안 된 곳에 있는 스크립트 ${blocked.length}개`,
+            evidence: uniq(blocked.map(s => s.loc)).slice(0, 10).join(', '), detail: '그 프리셋·캐릭터의 스크립트 사용을 허용하지 않아서 실행되지 않아요. 일부러 막아둔 게 아니라면 Tavern Helper에서 허용하세요.' });
+        if (empty.length) add({ sec: 'unused', level: 'low', certainty: 'confirmed', title: `내용이 빈 스크립트 ${empty.length}개`, evidence: empty.slice(0, 15).map(s => `${s.loc}/${s.name}`).join(', ') });
+        for (const s of bigData.slice(0, 10)) add({ sec: 'data', level: s.dataBytes > 200000 ? 'mid' : 'low', certainty: 'confirmed', title: `"${s.name}" 스크립트 변수가 ${fmtBytes(s.dataBytes)}예요`,
+            evidence: `${s.loc}`, detail: '스크립트가 쌓아 둔 데이터예요. 전역 스크립트라면 설정을 저장할 때마다 이만큼을 다시 써요. 기록·캐시라면 그 스크립트에서 정리할 수 있는지 보세요.' });
+
+        // 5) Leftovers
+        const presetSet = new Set(presetNames);
+        const avatarSet = new Set(chars.map(c => String(c.avatar)));
+        const stalePresets = Array.from(enabledPresets).filter(n => presetNames.length && !presetSet.has(n));
+        const staleChars = Array.from(enabledChars).filter(a => chars.length && !avatarSet.has(a));
+        if (stalePresets.length || staleChars.length) add({ sec: 'leftover', level: 'low', certainty: 'confirmed', title: `허용 목록에 없어진 프리셋 ${stalePresets.length}개 · 캐릭터 ${staleChars.length}개가 남아 있어요`,
+            evidence: [...stalePresets, ...staleChars].slice(0, 12).join(', '), detail: '지운 프리셋·캐릭터 이름이에요. 해는 없지만, 같은 이름으로 다시 만들면 자동으로 스크립트가 허용돼요.' });
+        if (ext.TavernHelper && typeof ext.TavernHelper === 'object') add({ sec: 'leftover', level: 'low', certainty: 'confirmed', title: `예전 버전 Tavern Helper 설정이 남아 있어요 (${fmtBytes(byteLen(JSON.stringify(ext.TavernHelper)))})`,
+            evidence: 'extension_settings.TavernHelper', detail: '새 버전으로 옮겨진 뒤 남은 옛 설정이에요. 지금 버전은 읽지 않아요.' });
+        if (th.script?.scriptsRepository && th.script?.scripts) add({ sec: 'leftover', level: 'low', certainty: 'confirmed', title: '전역 설정 안에 옛 형식 스크립트 목록(scriptsRepository)도 남아 있어요', evidence: fmtBytes(byteLen(JSON.stringify(th.script.scriptsRepository))) });
+        if (legacyChars) add({ sec: 'leftover', level: 'info', certainty: 'confirmed', title: `옛 형식 스크립트가 남은 캐릭터 카드 ${legacyChars}개`, evidence: 'data.extensions.TavernHelper_scripts', detail: '그 캐릭터를 열면 Tavern Helper가 새 형식으로 옮겨요.' });
+        if (shallow && !deep) add({ sec: 'note', level: 'info', certainty: 'confirmed', title: `캐릭터 카드 ${shallow}개는 아직 안 읽었어요`, evidence: '실리태번은 열어 본 캐릭터만 전체 내용을 불러와요', detail: '"캐릭터 카드도 전부 읽기"로 다시 점검하면 확인해요 (느려요).' });
+
+        // sizes
+        const sz = (v) => (v === undefined ? 0 : byteLen(JSON.stringify(v)));
+        const gScripts = locs[0].scripts;
+        const sizes = {
+            total: sz(th),
+            globalCode: gScripts.reduce((a, s) => a + s.bytes, 0),
+            globalData: gScripts.reduce((a, s) => a + s.dataBytes, 0),
+            variables: sz(ext.variables),
+            legacy: sz(ext.TavernHelper),
+        };
+        sizes.other = Math.max(0, sizes.total - sizes.globalCode - sizes.globalData);
+        const order = { high: 0, mid: 1, low: 2, info: 3, ok: 4 };
+        items.sort((a, b) => order[a.level] - order[b.level]);
+        let n = 0;
+        for (const it of items) it.id = `T${++n}`;
+        return { at: now(), installed: true, deep, items, locs, scripts, sizes, readChars, shallow,
+            counts: { scripts: scripts.length, live: scripts.filter(live).length, locs: locs.length, presetsAllowed: enabledPresets.size, charsAllowed: enabledChars.size, globalOn } };
+    }
+
+    function compactThReport(rep) {
+        return JSON.stringify({ 태번헬퍼: { 개수: rep.counts, 크기: Object.fromEntries(Object.entries(rep.sizes || {}).map(([k, v]) => [k, fmtBytes(v)])), 항목: rep.items.slice(0, 60).map(i => ({ id: i.id, lv: LEVELS[i.level], cert: i.certainty === 'confirmed' ? '확인됨' : '가능성', t: i.title.slice(0, 160), ev: String(i.evidence).slice(0, 200) })) } });
+    }
+
+    function renderThCheck(b) {
+        const rep = thc.report;
+        const runBtn = (deep) => h('button', { class: deep ? '' : 'pri', 'data-lock': '', onclick: async () => {
+            if (deep && !await ui.confirm('캐릭터 카드도 전부 읽기', `캐릭터 ${ctx().characters?.length || 0}개를 서버에서 하나씩 읽어요. 캐릭터가 많으면 1~2분 걸려요. 읽기만 해요.`, '시작')) return;
+            try { thc.report = await exclusive('Tavern Helper 점검 중', () => runTavernHelperCheck({ deep }, (m) => ui.progress(m)), { closable: true }); }
+            catch (e) { toast('error', errText(e), 'Tavern Helper 점검 실패'); }
+            dgRender();
+        } }, deep ? '캐릭터 카드도 전부 읽기 (느림)' : (rep ? '다시 점검' : 'Tavern Helper 점검'));
+        b.append(h('div', { class: 'sec' },
+            h('h3', { text: '🧰 Tavern Helper (酒馆助手) 점검' }),
+            h('p', { class: 'small muted', text: '전역·프리셋·캐릭터 카드에 있는 스크립트를 비교해요. 읽기만 해요. 전역 스크립트는 항상, 프리셋 스크립트는 그 프리셋을 쓸 때, 캐릭터 스크립트는 그 캐릭터를 열었을 때 실행돼요 (각각 허용돼 있을 때만). 그래서 "전역+프리셋"처럼 같이 실행되는 곳에 같은 코드가 있으면 두 번 실행될 수 있어요.' }),
+            h('div', { class: 'row' }, runBtn(false), rep?.installed ? runBtn(true) : null,
+                rep?.installed ? h('button', { onclick: () => exportThReport(rep) }, '보고서 내보내기') : null)));
+        if (!rep) return;
+        if (!rep.installed) {
+            b.appendChild(h('div', { class: 'empty', text: rep.legacyOnly ? '옛 버전 Tavern Helper 설정만 있어요. Tavern Helper를 한 번 켜면 새 형식으로 옮겨져요.' : 'Tavern Helper 설정을 찾지 못했어요 (설치되지 않았거나 한 번도 켜지 않았어요).' }));
+            return;
+        }
+        const s = rep.sizes, c = rep.counts;
+        b.append(h('div', { class: 'stat sec' },
+            h('div', { class: 'card' }, h('span', { class: 'small muted', text: '스크립트' }), h('b', { text: `${c.scripts}개` }), h('span', { class: 'small', text: `실행되는 것 ${c.live}개 · ${c.locs}곳` })),
+            h('div', { class: 'card' }, h('span', { class: 'small muted', text: 'tavern_helper 설정' }), h('b', { text: fmtBytes(s.total) }), h('span', { class: 'small', text: `코드 ${fmtBytes(s.globalCode)} · 스크립트 변수 ${fmtBytes(s.globalData)} · 기타 ${fmtBytes(s.other)}` })),
+            h('div', { class: 'card' }, h('span', { class: 'small muted', text: '전역 변수 (variables)' }), h('b', { text: fmtBytes(s.variables) })),
+            h('div', { class: 'card' }, h('span', { class: 'small muted', text: '전역 스크립트' }), h('b', { text: c.globalOn ? '켜짐' : '꺼짐' }), h('span', { class: 'small', text: `허용된 프리셋 ${c.presetsAllowed} · 캐릭터 ${c.charsAllowed}` }))));
+        const sec = (title, desc, arr) => arr.length ? h('details', { class: 'sec item', open: true }, h('summary', null, h('b', { text: title })), desc ? h('p', { class: 'small muted', text: desc }) : null, arr.map(reportItem)) : null;
+        const of = (x) => rep.items.filter(i => i.sec === x);
+        b.append(...[
+            sec(`⚠ 두 번 실행될 수 있는 스크립트 ${of('twice').length}`, '같이 실행되는 곳에 똑같은 코드가 있어요.', of('twice')),
+            sec(`📚 같은 라이브러리를 여러 번 불러옴 ${of('lib').length}`, 'import로 같은 외부 파일(예: MVU 같은 프레임워크)을 불러오는 스크립트들이에요. 주소에서 버전만 빼고 비교했어요.', of('lib')),
+            sec(`📦 저장만 중복된 스크립트 ${of('dupstore').length}`, '같이 실행되진 않지만 여러 프리셋·캐릭터에 똑같이 들어 있어요.', of('dupstore')),
+            sec(`🔀 이름은 같은데 코드가 다른 것 ${of('versions').length}`, null, of('versions')),
+            sec('🧹 안 쓰이는 것·큰 데이터', null, [...of('unused'), ...of('data')]),
+            sec('🗂 남은 옛 설정', null, of('leftover')),
+            sec('참고', null, of('note')),
+        ].filter(Boolean));
+        if (!rep.items.length) b.appendChild(h('div', { class: 'empty', text: '겹치거나 불필요한 스크립트를 찾지 못했어요.' }));
+        b.appendChild(h('details', { class: 'sec item' }, h('summary', { class: 'small', text: `스크립트가 있는 곳 ${rep.locs.length}` }),
+            rep.locs.map(l => h('div', { class: 'small', text: `${l.runs ? '✅' : '⛔'} ${l.label}: ${l.scripts.length}개 (켜짐 ${l.scripts.filter(x => x.enabled).length}) · 코드 ${fmtBytes(l.scripts.reduce((a, x) => a + x.bytes, 0))}${l.varBytes ? ` · 변수 ${fmtBytes(l.varBytes)}` : ''}` }))));
+        b.append(h('p', { class: 'small muted', text: '정리는 Tavern Helper의 스크립트 창(전역/프리셋/캐릭터 탭)에서 해요. 💬 상담 탭에서 "Tavern Helper 결과도 보내기"를 켜면 이 결과를 근거(T번호)로 상담할 수 있어요.' }));
+    }
+
+    function exportThReport(rep) {
+        const L = [`# Tavern Helper 점검 (${new Date(rep.at).toLocaleString()})`, '',
+            `- 스크립트 ${rep.counts.scripts}개 (실행 ${rep.counts.live}) · ${rep.counts.locs}곳 · 설정 ${fmtBytes(rep.sizes.total)} · 전역 변수 ${fmtBytes(rep.sizes.variables)}`, ''];
+        for (const i of rep.items) L.push(`- [${i.id}] ${LEVELS[i.level]}${i.certainty === 'possible' ? '(가능성)' : ''} ${i.title}`, `  - 근거: ${i.evidence}`, i.detail ? `  - ${i.detail}` : '');
+        L.push('', '## 스크립트가 있는 곳', ...rep.locs.map(l => `- ${l.runs ? '허용' : '막힘'} ${l.label}: ${l.scripts.length}개`));
+        downloadBlob(new W.Blob([L.filter(x => x !== '').join('\n')], { type: 'text/markdown' }), `tavern-helper-check-${stamp()}.md`);
+    }
+
     // ---- screen ----
     const dg = { tab: 'test', bodyEl: null, tabsEl: null, test: null, report: null, chatEl: null };
 
     function dgTabs() {
-        const tabs = [['test', '🧪 자가 테스트'], ['diag', '🩺 진단'], ['ext', '🧩 확장 점검'], ['consult', '💬 상담']];
+        const tabs = [['test', '🧪 자가 테스트'], ['diag', '🩺 진단'], ['ext', '🧩 확장 점검'], ['th', '🧰 Tavern Helper'], ['consult', '💬 상담']];
         dg.tabsEl.replaceChildren(...tabs.map(([k, l]) => h('button', { class: `sm${dg.tab === k ? ' on' : ''}`, onclick: () => { dg.tab = k; dgTabs(); dgRender(); } }, l)));
     }
 
@@ -4627,6 +4887,7 @@ details > summary { cursor: pointer; padding: 4px 0; }
             return;
         }
         if (dg.tab === 'ext') return renderExtCheck(b);
+        if (dg.tab === 'th') return renderThCheck(b);
         if (dg.tab === 'diag') {
             const scope = h('select', { 'aria-label': '진단 범위' },
                 h('option', { value: 'ext', text: '이 확장 관련만' }),
@@ -4660,7 +4921,7 @@ details > summary { cursor: pointer; padding: 4px 0; }
             return;
         }
         // consult
-        if (!dg.report && !xc.report) {
+        if (!dg.report && !xc.report && !thc.report?.installed) {
             b.appendChild(h('div', { class: 'empty' },
                 h('p', { text: '상담은 진단 결과를 바탕으로 해요. 먼저 진단이나 확장 점검을 실행해 주세요.' }),
                 h('button', { class: 'pri', onclick: () => { dg.tab = 'diag'; dgTabs(); dgRender(); } }, '진단 탭으로')));
@@ -4678,17 +4939,18 @@ details > summary { cursor: pointer; padding: 4px 0; }
         };
         drawChat();
         const input = h('textarea', { placeholder: '예: 지금 제일 조심해야 할 게 뭐예요?', style: { minHeight: '64px' } });
-        const starters = ['지금 가장 문제 되는 게 뭐예요?', '테마를 보관해도 안전해요?', '다른 확장이랑 충돌할 가능성이 있어요?', '꺼진 확장 중 지워도 되는 건 뭐예요?', '새로고침이 느린데 뭘 끄면 좋아요?'];
+        const starters = ['지금 가장 문제 되는 게 뭐예요?', '테마를 보관해도 안전해요?', '다른 확장이랑 충돌할 가능성이 있어요?', '꺼진 확장 중 지워도 되는 건 뭐예요?', '새로고침이 느린데 뭘 끄면 좋아요?', 'Tavern Helper 스크립트 중 정리할 건 뭐예요?'];
         const send = async (q) => {
             q = String(q || '').trim();
             if (!q) return;
             let source, dest;
             try { ({ source, dest } = picker.read()); } catch (e) { toast('error', errText(e)); return; }
             const withExt = !!(xc.report && attachExt.checked);
-            const sys = consultSystemPrompt(dg.report, withExt ? xc.report : null);
-            if (withExt) {
-                const ok = await ui.confirm('이번 한 번만 확장 점검 결과 보내기',
-                    `${dest}(으)로 이번 질문에 한해 확장 점검 결과(확장 이름, 판단, 근거 요약)를 함께 보내요.\n약 ${sys.length.toLocaleString()}자. README 원문, 확장 설정 값, 채팅 내용, API 키는 보내지 않아요.\n보낸 뒤 체크는 자동으로 꺼져요.`, '이번만 보내기');
+            const withTh = !!(thc.report?.installed && attachTh.checked);
+            const sys = consultSystemPrompt(dg.report, withExt ? xc.report : null, withTh ? thc.report : null);
+            if (withExt || withTh) {
+                const ok = await ui.confirm('이번 한 번만 점검 결과 보내기',
+                    `${dest}(으)로 이번 질문에 한해 ${[withExt ? '확장 점검 결과(확장 이름, 판단, 근거 요약)' : '', withTh ? 'Tavern Helper 점검 결과(스크립트 이름, 위치, 크기)' : ''].filter(Boolean).join('와 ')}를 함께 보내요.\n약 ${sys.length.toLocaleString()}자. README 원문, 스크립트 코드, 확장 설정 값, 채팅 내용, API 키는 보내지 않아요.\n보낸 뒤 체크는 자동으로 꺼져요.`, '이번만 보내기');
                 if (!ok) return;
                 consult.sentOnce = true;
             }
@@ -4704,29 +4966,33 @@ details > summary { cursor: pointer; padding: 4px 0; }
             try {
                 await exclusive('선생님이 답하는 중', async () => {
                     // keep only the last 6 messages so the request stays small
-                    const reply = await callAiChat(source, sys, consult.messages.slice(-6), withExt ? 1100 : 700);
+                    const reply = await callAiChat(source, sys, consult.messages.slice(-6), withExt || withTh ? 1100 : 700);
                     consult.messages.push({ role: 'assistant', content: String(reply).trim().slice(0, 4000) || '(빈 답변이 왔어요)' });
                 });
             } catch (e) {
                 consult.messages.push({ role: 'assistant', content: `연결에 문제가 있어서 답을 받지 못했어요: ${errText(e)}` });
             }
             attachExt.checked = false;
+            attachTh.checked = false;
             drawChat();
             dg.bodyEl.scrollTop = dg.bodyEl.scrollHeight;
         };
         const attachExt = h('input', { type: 'checkbox', disabled: !xc.report });
+        const attachTh = h('input', { type: 'checkbox', disabled: !thc.report?.installed });
         b.append(
             h('div', { class: 'sec' }, picker.el,
                 h('div', { class: 'small muted', style: { marginTop: '6px' }, text: dg.report ? `진단: ${new Date(dg.report.at).toLocaleString()} · ${dg.report.scope === 'all' ? '전체 환경' : '이 확장 관련'}` : '진단은 아직 안 했어요 (확장 점검 결과로만 상담해요)' }),
                 h('label', { class: 'chk', style: { marginTop: '6px' }, title: xc.report ? '' : '확장 점검 탭에서 먼저 점검해주세요' }, attachExt,
-                    h('span', { class: 'small', text: xc.report ? '이번 질문에 확장 점검 결과도 보내기 (1회용, 보낸 뒤 자동으로 꺼짐)' : '확장 점검 결과 보내기 (확장 점검 탭에서 먼저 점검해주세요)' }))),
+                    h('span', { class: 'small', text: xc.report ? '이번 질문에 확장 점검 결과도 보내기 (1회용, 보낸 뒤 자동으로 꺼짐)' : '확장 점검 결과 보내기 (확장 점검 탭에서 먼저 점검해주세요)' })),
+                h('label', { class: 'chk', style: { marginTop: '6px' } }, attachTh,
+                    h('span', { class: 'small', text: thc.report?.installed ? '이번 질문에 Tavern Helper 결과도 보내기 (1회용)' : 'Tavern Helper 결과 보내기 (Tavern Helper 탭에서 먼저 점검해주세요)' }))),
             h('div', { class: 'sec' }, dg.chatEl),
             h('div', { class: 'chips', style: { marginBottom: '8px' } }, starters.map(sq => h('button', { class: 'chip', 'data-lock': '', onclick: () => send(sq) }, sq))),
             input,
             h('div', { class: 'row', style: { marginTop: '8px' } },
                 h('button', { class: 'pri', 'data-lock': '', onclick: () => send(input.value) }, '보내기'),
                 h('button', { class: 'sm', onclick: () => { consult.messages = []; drawChat(); } }, '대화 지우기'),
-                h('button', { class: 'sm', onclick: () => ui.dialog({ title: '보내는 내용', body: h('pre', { class: 'diff', style: { maxHeight: 'none' }, text: consultSystemPrompt(dg.report, attachExt.checked ? xc.report : null) }), buttons: [{ label: '닫기', value: true }], wide: true }) }, '보내는 내용 보기')));
+                h('button', { class: 'sm', onclick: () => ui.dialog({ title: '보내는 내용', body: h('pre', { class: 'diff', style: { maxHeight: 'none' }, text: consultSystemPrompt(dg.report, attachExt.checked ? xc.report : null, attachTh.checked ? thc.report : null) }), buttons: [{ label: '닫기', value: true }], wide: true }) }, '보내는 내용 보기')));
     }
 
     async function doSelfTest(full) {
