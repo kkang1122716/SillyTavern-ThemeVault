@@ -9,7 +9,9 @@
  *   - The active theme is never archived.
  *
  * Preset checker
- *   - Read-only. Never changes or deletes presets.
+ *   - Checking is read-only. Archive / delete / merge / regex tidy-up run
+ *     only from a button plus a confirmation, and each keeps a verified copy
+ *     first (archived presets and "before" copies can be put back).
  *   - Quick check runs locally. The optional AI step sends a short summary to
  *     an API the user picks, only after a confirmation that shows the size.
  *
@@ -39,7 +41,7 @@
     const ctx = () => W.SillyTavern.getContext();
     const MODULE = 'theme_vault';
     const LOG = '[ThemeVault]';
-    const VERSION = '1.0.0';
+    const VERSION = '1.1.0';
 
     const INDEX_NAME = 'themevault-index.json';
     const INDEX_BAK_NAME = 'themevault-index.bak.json';
@@ -58,6 +60,8 @@
         threshold: 70,
         cleanupKeep: 10,
         aiMaxPairs: 8,
+        lastOpenedAt: 0,
+        presetDeleteKeepCopy: true,
     });
 
     function settings() {
@@ -205,13 +209,35 @@
     // ------------------------------------------------------------------
     function absUrl(path) { return new URL(path, W.location.origin).href; }
 
-    async function apiPost(path, body) {
-        const res = await W.fetch(absUrl(path), {
+    /**
+     * fetch with a time limit. Without one, a stalled request (server busy,
+     * phone network switch, browser connection limit) waits forever and the
+     * screen stays on "loading" for good.
+     */
+    async function fetchT(url, opts, ms, what) {
+        const ctrl = new W.AbortController();
+        const timer = setTimeout(() => ctrl.abort(), ms);
+        try {
+            return await W.fetch(url, { ...opts, signal: ctrl.signal });
+        } catch (e) {
+            if (e && e.name === 'AbortError') {
+                const err = new Error(`${what || '서버 요청'} 응답이 ${Math.round(ms / 1000)}초 동안 없어요. 서버나 네트워크를 확인하고 다시 시도해주세요.`);
+                err.timeout = true;
+                throw err;
+            }
+            throw e;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    async function apiPost(path, body, ms = 90000) {
+        const res = await fetchT(absUrl(path), {
             method: 'POST',
             headers: ctx().getRequestHeaders(),
             body: JSON.stringify(body ?? {}),
             cache: 'no-store',
-        });
+        }, ms, path);
         if (!res.ok) {
             let detail = '';
             try { detail = (await res.text()).slice(0, 200); } catch { /* ignore */ }
@@ -237,7 +263,7 @@
     /** @returns {Promise<Uint8Array|null>} null when the file does not exist */
     async function readUserFile(path) {
         if (!isOwnFilePath(path)) throw new Error(`이 확장이 만든 파일이 아니에요: ${path}`);
-        const res = await W.fetch(absUrl(`/${path}?nocache=${now()}`), { cache: 'no-store' });
+        const res = await fetchT(absUrl(`/${path}?nocache=${now()}`), { cache: 'no-store' }, 30000, '파일 읽기');
         if (res.status === 404) return null;
         if (!res.ok) throw new Error(`파일 읽기 실패 (HTTP ${res.status})`);
         return new Uint8Array(await res.arrayBuffer());
@@ -289,17 +315,24 @@
     let themeDataAt = 0;
 
     /** Loads every theme from the server. Heavy (same call SillyTavern makes at startup). */
+    let themeDataLoading = null;
     async function loadThemeData(force = false) {
-        if (themeData && !force && now() - themeDataAt < 5 * 60 * 1000) return themeData;
-        const res = await apiPost('/api/settings/get', {});
-        const json = await res.json();
-        const map = new Map();
-        for (const t of (Array.isArray(json?.themes) ? json.themes : [])) {
-            if (t && typeof t === 'object' && typeof t.name === 'string') map.set(t.name, t);
-        }
-        themeData = map;
-        themeDataAt = now();
-        return map;
+        if (themeData && !force && now() - themeDataAt < 10 * 60 * 1000) return themeData;
+        // Two callers at once share one request (this call is heavy: it returns
+        // every theme AND every preset, the same as SillyTavern's startup).
+        if (themeDataLoading) return themeDataLoading;
+        themeDataLoading = (async () => {
+            const res = await apiPost('/api/settings/get', {}, 180000);
+            const json = await res.json();
+            const map = new Map();
+            for (const t of (Array.isArray(json?.themes) ? json.themes : [])) {
+                if (t && typeof t === 'object' && typeof t.name === 'string') map.set(t.name, t);
+            }
+            themeData = map;
+            themeDataAt = now();
+            return map;
+        })();
+        try { return await themeDataLoading; } finally { themeDataLoading = null; }
     }
 
     const COLOR_RE = /^(rgba?\(\s*[\d.]+%?\s*,\s*[\d.]+%?\s*,\s*[\d.]+%?\s*(,\s*[\d.]+%?\s*)?\)|#[0-9a-fA-F]{3,8})$/;
@@ -371,6 +404,7 @@
         lastOpenedAt: 0,
         lastBackupAt: 0,
         items: new Map(), // name -> item
+        presets: [], // archived preset copies: {id,name,kind,file,hash,rawSize,fileSize,at,allowedRegex,note}
     };
 
     function cleanStr(v, max) { return typeof v === 'string' ? v.slice(0, max) : ''; }
@@ -410,6 +444,21 @@
             hasExternal: !!i.hasExternal,
         };
     }
+    function cleanPresetEntry(raw) {
+        if (!raw || typeof raw !== 'object' || typeof raw.name !== 'string' || !raw.name || !isOwnFilePath(raw.file)) return null;
+        return {
+            id: cleanStr(raw.id, 40) || hashStr(raw.file).slice(0, 12),
+            name: cleanStr(raw.name, 300),
+            kind: ['snapshot', 'regex'].includes(raw.kind) ? raw.kind : 'archived',
+            file: raw.file,
+            hash: cleanStr(raw.hash, 64),
+            rawSize: Number(raw.rawSize) || 0,
+            fileSize: Number(raw.fileSize) || 0,
+            at: Number(raw.at) || 0,
+            allowedRegex: !!raw.allowedRegex,
+            note: cleanStr(raw.note, 300),
+        };
+    }
     function newItem(name) {
         return { name, alias: '', note: '', tags: [], pinned: false, firstSeen: now(), archive: null, archived: false, info: null };
     }
@@ -431,11 +480,17 @@
             it.info = cleanInfo(raw.info);
             items.set(it.name, it);
         }
+        const presets = [];
+        for (const raw of (Array.isArray(json.presets) ? json.presets : [])) {
+            const e = cleanPresetEntry(raw);
+            if (e) presets.push(e);
+        }
         return {
             rev: Number(json.rev) || 0,
             lastOpenedAt: Number(json.lastOpenedAt) || 0,
             lastBackupAt: Number(json.lastBackupAt) || 0,
             items,
+            presets,
         };
     }
 
@@ -447,7 +502,11 @@
             updatedAt: now(),
             lastOpenedAt: vault.lastOpenedAt,
             lastBackupAt: vault.lastBackupAt,
-            items: Array.from(vault.items.values()),
+            items: Array.from(vault.items.values()).map(it => ({
+                name: it.name, alias: it.alias, note: it.note, tags: it.tags, pinned: it.pinned,
+                firstSeen: it.firstSeen, archive: it.archive, archived: it.archived, info: it.info,
+            })),
+            presets: vault.presets,
         });
     }
 
@@ -476,6 +535,7 @@
         vault.rev = parsed ? parsed.rev : 0;
         vault.lastOpenedAt = parsed ? parsed.lastOpenedAt : 0;
         vault.lastBackupAt = parsed ? parsed.lastBackupAt : 0;
+        vault.presets = parsed ? parsed.presets : [];
         vault.lastRaw = parsed ? text : null;
         vault.fromBackup = fromBackup;
         vault.loaded = true;
@@ -516,8 +576,9 @@
     /** Matches the index with the themes SillyTavern currently lists. */
     function syncVaultWithThemes() {
         const active = new Set(activeThemeNames());
+        let added = 0;
         for (const name of active) {
-            if (!vault.items.has(name)) vault.items.set(name, newItem(name));
+            if (!vault.items.has(name)) { vault.items.set(name, newItem(name)); added++; }
         }
         for (const it of vault.items.values()) {
             it.isActive = active.has(it.name);
@@ -528,13 +589,20 @@
             it.isMissing = !it.isActive && !it.archive;
             it.isNew = it.isActive && it.firstSeen > vault.lastOpenedAt && vault.lastOpenedAt > 0;
         }
+        return added;
     }
 
+    /** @returns {number} how many items got new or changed info */
     function updateInfoFromData(data) {
+        let changed = 0;
         for (const [name, theme] of data) {
             const it = vault.items.get(name);
-            if (it) it.info = themeInfo(theme);
+            if (!it) continue;
+            const info = themeInfo(theme);
+            if (!it.info || it.info.hash !== info.hash) changed++;
+            it.info = info;
         }
+        return changed;
     }
 
     // ------------------------------------------------------------------
@@ -595,15 +663,21 @@
     // Operations (one at a time)
     // ------------------------------------------------------------------
     let busy = null;
+    // Read-only work (opening, reading info) may be left at any time: closing
+    // the window only hides it, nothing is half-written. Only work that
+    // deletes or writes theme/preset files keeps the window open.
+    let busyClosable = false;
     function onBeforeUnload(e) { e.preventDefault(); e.returnValue = ''; return ''; }
-    async function exclusive(label, fn) {
+    async function exclusive(label, fn, { closable = false } = {}) {
         if (busy) { toast('warning', `"${busy}" 작업이 끝날 때까지 기다려주세요.`); return undefined; }
         busy = label;
-        W.addEventListener('beforeunload', onBeforeUnload);
+        busyClosable = closable;
+        if (!closable) W.addEventListener('beforeunload', onBeforeUnload);
         ui.setBusy(label);
         try { return await fn(); }
         finally {
             busy = null;
+            busyClosable = false;
             W.removeEventListener('beforeunload', onBeforeUnload);
             ui.setBusy(null);
         }
@@ -1053,13 +1127,14 @@
                 findKey: hashStr(r.findRegex ?? ''),
                 disabled: !!r.disabled,
                 bytes: byteLen(JSON.stringify(r)),
+                raw: r,
             }));
             const scripts = [];
             if (ext.tavern_helper) collectScripts(ext.tavern_helper, scripts);
             const parts = {
                 prompts: byteLen(JSON.stringify(preset.prompts ?? [])),
                 regex: byteLen(JSON.stringify(ext.regex_scripts ?? [])),
-                scripts: byteLen(JSON.stringify(ext.tavern_helper ?? null)),
+                scripts: ext.tavern_helper ? byteLen(JSON.stringify(ext.tavern_helper)) : 0,
             };
             const size = byteLen(json);
             parts.other = Math.max(0, size - parts.prompts - parts.regex - parts.scripts);
@@ -1162,18 +1237,43 @@
             const within = new Map();
             for (const r of p.regex) {
                 within.set(r.key, (within.get(r.key) || 0) + 1);
-                if (!rmap.has(r.key)) rmap.set(r.key, { name: r.name, bytes: r.bytes, presets: new Set(), withinDup: [] });
+                if (!rmap.has(r.key)) rmap.set(r.key, { key: r.key, name: r.name, bytes: r.bytes, sample: r.raw, presets: new Set(), withinDup: [], withinDupPresets: [], enabledIn: new Set(), disabledIn: new Set() });
                 rmap.get(r.key).presets.add(p.name);
+                rmap.get(r.key)[r.disabled ? 'disabledIn' : 'enabledIn'].add(p.name);
                 if (!fmap.has(r.findKey)) fmap.set(r.findKey, new Map());
                 fmap.get(r.findKey).set(r.key, r.name);
                 if (globalKeys.has(r.key) && !r.disabled && !globalKeys.get(r.key).disabled) {
                     result.regexGlobalDup.push({ preset: p.name, regex: r.name, allowed: allowedSet.has(p.name) });
                 }
             }
-            for (const [k, c] of within) if (c > 1) rmap.get(k).withinDup.push(`${p.name} (×${c})`);
+            for (const [k, c] of within) if (c > 1) { rmap.get(k).withinDup.push(`${p.name} (×${c})`); rmap.get(k).withinDupPresets.push(p.name); }
         }
         result.regex = Array.from(rmap.values()).filter(r => r.presets.size > 1 || r.withinDup.length)
-            .map(r => ({ name: r.name, bytes: r.bytes, count: r.presets.size, presets: Array.from(r.presets), withinDup: r.withinDup }))
+            .map(r => {
+                const presetsWith = Array.from(r.presets);
+                const g = globalKeys.get(r.key) || null;
+                const notAllowed = presetsWith.filter(n => !allowedSet.has(n));
+                const mixed = r.enabledIn.size > 0 && r.disabledIn.size > 0;
+                const missing = presets.length - presetsWith.length;
+                // How this regex can be tidied, and whether that keeps behavior the same.
+                let plan = null;
+                if (g && !g.disabled) {
+                    plan = { mode: 'dropPreset', safe: true, why: '같은 정규식이 전역에 켜져 있어요. 프리셋 쪽 사본을 지우면 허용된 프리셋에서 두 번 적용되던 것이 한 번으로 돌아오고, 허용 안 된 프리셋은 원래 실행되지 않았으니 바뀌는 게 없어요.' };
+                } else if (!g && presetsWith.length > 1) {
+                    const notes = [];
+                    if (missing > 0) notes.push(`이 정규식이 없는 프리셋 ${missing}개에도 적용되기 시작해요`);
+                    if (notAllowed.length && r.enabledIn.size) notes.push(`프리셋 정규식이 허용 안 돼서 지금은 실행되지 않던 프리셋 ${notAllowed.length}개에서도 실행돼요`);
+                    if (mixed) notes.push(`어떤 프리셋에선 켜져 있고(${r.enabledIn.size}) 어떤 프리셋에선 꺼져 있어요(${r.disabledIn.size})`);
+                    plan = { mode: 'global', safe: notes.length === 0, why: notes.length ? `전역으로 옮기면: ${notes.join(' / ')}.` : '모든 프리셋에 똑같이 들어 있고 모두 허용돼 있어서, 전역 하나로 옮겨도 동작이 같아요 (실행 순서만 전역 쪽으로 앞당겨져요).' };
+                } else if (g && g.disabled) {
+                    plan = { mode: 'none', safe: false, why: '전역에도 같은 정규식이 있는데 꺼져 있어요. 어느 쪽을 쓸지 직접 정해주세요.' };
+                }
+                return {
+                    key: r.key, name: r.name, bytes: r.bytes, count: r.presets.size, presets: presetsWith,
+                    withinDup: r.withinDup, withinDupPresets: r.withinDupPresets, sample: r.sample,
+                    enabledIn: Array.from(r.enabledIn), disabledIn: Array.from(r.disabledIn), notAllowed, missing, plan,
+                };
+            })
             .sort((x, y) => (y.count - 1) * y.bytes - (x.count - 1) * x.bytes);
         for (const m of fmap.values()) if (m.size > 1) result.regexConflicts.push({ variants: m.size, names: Array.from(new Set(m.values())).slice(0, 6) });
         result.regexConflicts.sort((x, y) => y.variants - x.variants);
@@ -1313,6 +1413,369 @@
             counts: { same: rows.filter(r => r.kind === 'same').length, changed, onlyA, onlyB },
             rows, regex, scripts, samplers: samplers.slice(0, 40), toggles,
         };
+    }
+
+    // ------------------------------------------------------------------
+    // Preset changes (only when the user presses a button and confirms)
+    //   - archive: gzip copy in user/files, read back and compared, recorded
+    //     in the vault index, and only then the preset is deleted
+    //   - every change that rewrites or deletes a preset first keeps a copy
+    //     that can be put back from the "보관된 프리셋" tab
+    // ------------------------------------------------------------------
+    const PRESET_API = 'openai';
+
+    function presetManager() {
+        const pm = ctx().getPresetManager?.(PRESET_API);
+        if (!pm) throw new Error('채팅 완성 프리셋 관리자를 찾지 못했어요');
+        return pm;
+    }
+    function presetSelectEl(pm) {
+        const sel = pm.select;
+        if (sel && sel[0] instanceof W.Element) return sel[0];
+        if (sel instanceof W.Element) return sel;
+        return D.getElementById('settings_preset_openai');
+    }
+    function selectedPresetName() {
+        try { return String(presetManager().getSelectedPresetName() || ''); } catch { return ''; }
+    }
+    function presetSlot(name) {
+        const pm = presetManager();
+        const { presets, preset_names } = pm.getPresetList(PRESET_API);
+        const idx = preset_names && Object.hasOwn(preset_names, name) ? preset_names[name] : undefined;
+        if (idx === undefined || !presets?.[idx]) return null;
+        return { pm, idx, preset: presets[idx], presets, preset_names };
+    }
+    function presetExists(name) { try { return !!presetSlot(name); } catch { return false; } }
+    function isPresetRegexAllowed(name) {
+        const a = ctx().extensionSettings?.preset_allowed_regex?.[PRESET_API];
+        return Array.isArray(a) && a.includes(name);
+    }
+    function setPresetRegexAllowed(name) {
+        const ext = ctx().extensionSettings;
+        if (!ext.preset_allowed_regex || typeof ext.preset_allowed_regex !== 'object') ext.preset_allowed_regex = {};
+        if (!Array.isArray(ext.preset_allowed_regex[PRESET_API])) ext.preset_allowed_regex[PRESET_API] = [];
+        if (!ext.preset_allowed_regex[PRESET_API].includes(name)) ext.preset_allowed_regex[PRESET_API].push(name);
+        saveSettings();
+    }
+    function newUuid() {
+        try { const u = ctx().uuidv4?.(); if (u) return u; } catch { /* fall back */ }
+        return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+            const r = Math.random() * 16 | 0;
+            return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+        });
+    }
+
+    /** Fresh index before a preset change, so another tab's changes are not overwritten. */
+    async function freshVault() {
+        await loadIndex();
+        syncVaultWithThemes();
+    }
+
+    /** Writes one verified copy to user/files and records it (caller saves the index). */
+    async function writePresetCopy(name, payload, kind, note) {
+        const json = JSON.stringify(payload);
+        const hash = hashStr(json);
+        const rec = kind === 'regex'
+            ? { format: 'themevault-regex-snapshot', version: 1, apiId: PRESET_API, name, kind, archivedAt: now(), hash, data: payload }
+            : { format: 'themevault-preset', version: 1, apiId: PRESET_API, name, kind, archivedAt: now(), hash, allowedRegex: isPresetRegexAllowed(name), preset: payload };
+        const text = JSON.stringify(rec);
+        const bytes = canGzip ? await gzipText(text) : enc.encode(text);
+        const fname = `tv-p${kind[0]}-${hashStr(name).slice(0, 10)}-${hash.slice(0, 12)}-${now().toString(36)}.json${canGzip ? '.gz' : ''}`;
+        const path = await uploadUserFile(fname, bytes);
+        const back = await readUserFile(path);
+        if (!back) throw new Error('업로드한 사본을 다시 읽을 수 없어요');
+        let backText;
+        try { backText = await bytesToText(back); } catch { throw new Error('업로드한 사본이 손상돼 있어요'); }
+        if (backText !== text) throw new Error('업로드한 사본 내용이 원본과 달라요');
+        const entry = {
+            id: `${now().toString(36)}${hash.slice(0, 6)}`,
+            name, kind, file: path, hash,
+            rawSize: byteLen(json), fileSize: bytes.length, at: now(),
+            allowedRegex: kind !== 'regex' && isPresetRegexAllowed(name),
+            note: cleanStr(note || '', 300),
+        };
+        vault.presets.push(entry);
+        return entry;
+    }
+
+    async function readPresetCopy(entry) {
+        const u8 = await readUserFile(entry.file);
+        if (!u8) throw new Error('보관 파일을 찾을 수 없어요');
+        const rec = JSON.parse(await bytesToText(u8));
+        const payload = entry.kind === 'regex' ? rec?.data : rec?.preset;
+        if (!rec || !payload || typeof payload !== 'object') throw new Error('보관 파일 형식이 올바르지 않아요');
+        if (hashStr(JSON.stringify(payload)) !== rec.hash || (entry.hash && rec.hash !== entry.hash)) throw new Error('보관 파일 내용 검증에 실패했어요 (손상 가능성)');
+        return rec;
+    }
+
+    /** Removes a preset from SillyTavern the same way its own delete button does. */
+    async function deletePresetInST(name) {
+        const pm = presetManager();
+        if (name === selectedPresetName()) throw new Error('지금 사용 중인 프리셋이라 건너뜀');
+        if (!presetSlot(name)) throw new Error('프리셋 목록에 없어요');
+        const ok = await pm.deletePreset(name);
+        if (ok === false) throw new Error('서버에서 지우지 못했어요 (새로고침 후 확인해주세요)');
+        try { await ctx().eventSource.emit(ctx().event_types.PRESET_DELETED, { apiId: PRESET_API, name }); } catch (e) { console.warn(LOG, 'PRESET_DELETED emit', e); }
+        saveSettings();
+    }
+
+    /** Adds or replaces a preset in SillyTavern's list without switching to it. */
+    function putPresetInList(name, preset) {
+        const pm = presetManager();
+        const { presets, preset_names } = pm.getPresetList(PRESET_API);
+        if (Object.hasOwn(preset_names, name)) { presets[preset_names[name]] = preset; return; }
+        presets.push(preset);
+        const value = presets.length - 1;
+        preset_names[name] = value;
+        const el = presetSelectEl(pm);
+        if (el) {
+            const o = D.createElement('option');
+            o.value = String(value);
+            o.textContent = name;
+            el.appendChild(o);
+        }
+    }
+
+    async function savePresetFile(name, preset) {
+        const res = await apiPost('/api/presets/save', { preset, name, apiId: PRESET_API });
+        const j = await res.json().catch(() => ({}));
+        return typeof j?.name === 'string' && j.name ? j.name : name;
+    }
+
+    function uniquePresetName(base) {
+        let n = 2;
+        let name = `${base} (복원)`;
+        while (presetExists(name)) name = `${base} (복원 ${n++})`;
+        return name;
+    }
+
+    /**
+     * kind 'archived': copy then delete. kind 'snapshot': copy then delete (a
+     * "삭제 전 사본"). keepCopy false: delete without a copy.
+     */
+    async function removePresets(names, { kind = 'archived', keepCopy = true, note = '' }, progress) {
+        const cur = selectedPresetName();
+        const skipped = [];
+        const targets = [];
+        for (const n of names) {
+            if (n === cur) skipped.push([n, '지금 사용 중인 프리셋']);
+            else if (!presetExists(n)) skipped.push([n, '목록에 없음']);
+            else targets.push(n);
+        }
+        const failed = [];
+        const copied = [];
+        if (keepCopy && targets.length) {
+            await freshVault();
+            let i = 0;
+            for (const n of targets) {
+                progress(`사본 저장·검증 ${++i}/${targets.length}: ${n}`);
+                try { copied.push([n, await writePresetCopy(n, presetSlot(n).preset, kind, note)]); }
+                catch (e) { failed.push([n, `사본 저장 실패, 지우지 않음: ${errText(e)}`]); }
+            }
+            if (copied.length) { progress('보관함 목록 저장 중…'); await saveIndex(); }
+        }
+        const toDelete = keepCopy ? copied.map(([n]) => n) : targets;
+        const done = [];
+        let i = 0;
+        for (const n of toDelete) {
+            progress(`프리셋 정리 ${++i}/${toDelete.length}`);
+            try { await deletePresetInST(n); done.push(n); }
+            catch (e) {
+                failed.push([n, errText(e)]);
+                const c = copied.find(([x]) => x === n);
+                if (c) { c[1].kind = 'snapshot'; c[1].note = '정리 실패 때 남은 사본 (원본은 그대로)'; }
+            }
+        }
+        if (keepCopy && copied.some(([n]) => !done.includes(n))) { try { await saveIndex(); } catch (e) { console.warn(LOG, e); } }
+        return { done, failed, skipped };
+    }
+
+    async function restorePresetCopies(entries, progress, onConflict) {
+        await freshVault();
+        const restored = [];
+        const failed = [];
+        let i = 0;
+        for (const e0 of entries) {
+            const entry = vault.presets.find(x => x.id === e0.id);
+            progress(`꺼내는 중 ${++i}/${entries.length}`);
+            if (!entry) { failed.push([e0.name, '보관함 목록에 없어요']); continue; }
+            try {
+                const rec = await readPresetCopy(entry);
+                if (entry.kind === 'regex') { restored.push(...await restoreRegexSnapshot(rec.data)); continue; }
+                let name = entry.name;
+                if (presetExists(name)) {
+                    const choice = await onConflict(name);
+                    if (choice === 'skip') { failed.push([name, '건너뜀 (같은 이름 있음)']); continue; }
+                    if (choice === 'overwrite' && name === selectedPresetName()) { failed.push([name, '사용 중인 프리셋은 덮어쓰지 않아요']); continue; }
+                    if (choice === 'rename') name = uniquePresetName(name);
+                }
+                const saved = await savePresetFile(name, rec.preset);
+                putPresetInList(saved, rec.preset);
+                if (rec.allowedRegex) setPresetRegexAllowed(saved);
+                if (entry.kind === 'archived' && saved === entry.name) {
+                    if (settings().keepArchiveAfterRestore) { entry.kind = 'snapshot'; entry.note = '꺼낸 뒤 남겨둔 사본'; }
+                    else {
+                        try { await deleteUserFile(entry.file); } catch (e) { console.warn(LOG, e); }
+                        vault.presets = vault.presets.filter(x => x !== entry);
+                    }
+                }
+                restored.push(saved);
+            } catch (e) { failed.push([entry.name, errText(e)]); }
+        }
+        progress('보관함 목록 저장 중…');
+        await saveIndex();
+        return { restored, failed };
+    }
+
+    async function forgetPresetCopies(entries) {
+        await freshVault();
+        const ids = new Set(entries.map(e => e.id));
+        const gone = vault.presets.filter(x => ids.has(x.id));
+        vault.presets = vault.presets.filter(x => !ids.has(x.id));
+        await saveIndex();
+        for (const e of gone) { try { await deleteUserFile(e.file); } catch (err) { console.warn(LOG, err); } }
+        return gone.length;
+    }
+
+    /**
+     * Copies what only `other` has into `keep` (prompts are added switched off,
+     * regex scripts as they are), then handles `other` (archive/delete/keep).
+     */
+    async function mergePresets(keepName, otherName, opts, progress) {
+        const ks = presetSlot(keepName), os = presetSlot(otherName);
+        if (!ks || !os) throw new Error('프리셋을 찾지 못했어요');
+        const K = structuredClone(ks.preset);
+        const O = os.preset;
+        let addedPrompts = 0, addedRegex = 0;
+        if (opts.prompts && Array.isArray(O.prompts)) {
+            if (!Array.isArray(K.prompts)) K.prompts = [];
+            const ids = new Set(K.prompts.map(p => String(p?.identifier ?? '')));
+            const hashes = new Set(K.prompts.map(p => hashStr(normalizeContent(p?.content))));
+            for (const op of O.prompts) {
+                if (!op || typeof op !== 'object' || op.marker) continue;
+                const content = normalizeContent(op.content);
+                if (!content || hashes.has(hashStr(content))) continue;
+                const np = structuredClone(op);
+                let id = String(op.identifier ?? '') || newUuid();
+                if (ids.has(id)) { id = `${id}-m${hashStr(content).slice(0, 6)}`; np.name = `${op.name || op.identifier} (합침)`; }
+                np.identifier = id;
+                K.prompts.push(np);
+                ids.add(id);
+                hashes.add(hashStr(content));
+                for (const po of (Array.isArray(K.prompt_order) ? K.prompt_order : [])) {
+                    if (po && Array.isArray(po.order)) po.order.push({ identifier: id, enabled: false });
+                }
+                addedPrompts++;
+            }
+        }
+        const oRegex = Array.isArray(O.extensions?.regex_scripts) ? O.extensions.regex_scripts : [];
+        if (opts.regex && oRegex.length) {
+            if (!K.extensions || typeof K.extensions !== 'object') K.extensions = {};
+            if (!Array.isArray(K.extensions.regex_scripts)) K.extensions.regex_scripts = [];
+            const keys = new Set(K.extensions.regex_scripts.map(regexKey));
+            for (const r of oRegex) {
+                if (!r || typeof r !== 'object' || keys.has(regexKey(r))) continue;
+                K.extensions.regex_scripts.push({ ...structuredClone(r), id: newUuid() });
+                keys.add(regexKey(r));
+                addedRegex++;
+            }
+        }
+        if (addedPrompts || addedRegex) {
+            await freshVault();
+            progress(`"${keepName}" 바꾸기 전 사본 저장 중…`);
+            await writePresetCopy(keepName, ks.preset, 'snapshot', `합치기 전 (${otherName} 내용 추가 전)`);
+            await saveIndex();
+            progress(`"${keepName}" 저장 중…`);
+            await savePresetFile(keepName, K);
+            ks.presets[ks.idx] = K;
+            if (keepName === selectedPresetName()) {
+                // Reload the in-use preset so the screen and the next save use the merged version.
+                try { await ks.pm.selectPreset(String(ks.idx)); } catch (e) { console.warn(LOG, 'reselect', e); }
+            }
+        }
+        let other = null;
+        if (opts.other !== 'keep') {
+            other = await removePresets([otherName], { kind: opts.other === 'delete' ? 'snapshot' : 'archived', keepCopy: opts.other !== 'delete' || settings().presetDeleteKeepCopy, note: `"${keepName}"에 합침` }, progress);
+        }
+        return { addedPrompts, addedRegex, other };
+    }
+
+    // ---- regex tidy-up ----
+    function presetRegex(name) {
+        const v = presetManager().readPresetExtensionField({ name, path: 'regex_scripts' });
+        return Array.isArray(v) ? v : [];
+    }
+    async function writePresetRegex(name, arr) {
+        await presetManager().writePresetExtensionField({ name, path: 'regex_scripts', value: arr });
+    }
+
+    /** Puts regex arrays back from a "정규식 정리 전" copy. */
+    async function restoreRegexSnapshot(data) {
+        const out = [];
+        for (const [name, arr] of Object.entries(data?.presets || {})) {
+            if (!presetExists(name) || !Array.isArray(arr)) continue;
+            await writePresetRegex(name, arr);
+            out.push(`${name} (정규식)`);
+        }
+        if (Array.isArray(data?.global)) {
+            ctx().extensionSettings.regex = data.global;
+            saveSettings();
+            out.push('전역 정규식');
+        }
+        return out;
+    }
+
+    /**
+     * groups: regex groups from quickCheck. mode per group:
+     *   'within'     remove extra identical copies inside one preset
+     *   'dropPreset' remove preset copies (the same regex is on in global)
+     *   'global'     move to global: one copy in global, removed from presets
+     */
+    async function tidyRegex(jobs, progress) {
+        const ext = ctx().extensionSettings;
+        const touched = new Set();
+        for (const { group, mode } of jobs) {
+            for (const n of (mode === 'within' ? group.withinDupPresets : group.presets)) if (presetExists(n)) touched.add(n);
+        }
+        if (!touched.size) return { presets: 0, moved: 0, removed: 0 };
+        await freshVault();
+        progress('바꾸기 전 정규식 사본 저장 중…');
+        const snap = { presets: {}, global: structuredClone(Array.isArray(ext.regex) ? ext.regex : []) };
+        for (const n of touched) snap.presets[n] = structuredClone(presetRegex(n));
+        await writePresetCopy(`정규식 정리 전 (${touched.size}개 프리셋)`, snap, 'regex', jobs.map(j => j.group.name).slice(0, 8).join(', '));
+        await saveIndex();
+
+        const next = new Map(Array.from(touched).map(n => [n, presetRegex(n).slice()]));
+        let moved = 0, removed = 0;
+        for (const { group, mode } of jobs) {
+            if (mode === 'global') {
+                const anyOn = group.enabledIn.length > 0;
+                if (!Array.isArray(ext.regex)) ext.regex = [];
+                if (!ext.regex.some(r => r && regexKey(r) === group.key)) {
+                    ext.regex.push({ ...structuredClone(group.sample), id: newUuid(), disabled: !anyOn });
+                    moved++;
+                }
+            }
+            for (const [n, arr] of next) {
+                if (mode === 'within' && !group.withinDupPresets.includes(n)) continue;
+                if (mode !== 'within' && !group.presets.includes(n)) continue;
+                let seen = false;
+                const kept = arr.filter(r => {
+                    if (!r || regexKey(r) !== group.key) return true;
+                    if (mode === 'within' && !seen) { seen = true; return true; }
+                    return false;
+                });
+                removed += arr.length - kept.length;
+                next.set(n, kept);
+            }
+        }
+        let i = 0;
+        for (const [n, arr] of next) {
+            progress(`프리셋 정규식 저장 ${++i}/${next.size}`);
+            await writePresetRegex(n, arr);
+        }
+        saveSettings();
+        return { presets: next.size, moved, removed };
     }
 
     // ---- AI judgment (optional) ----
@@ -1532,21 +1995,52 @@
         return nodes;
     }
 
+    /**
+     * The live page's CSS as text, built once and reused. Earlier versions
+     * added every <link> stylesheet to each preview, so every preview made the
+     * browser fetch dozens of CSS files again. On a busy server or phone those
+     * requests could pile up and the preview never finished.
+     */
+    let pageCssCache = null;
+    function pageCss() {
+        const sheets = Array.from(D.styleSheets);
+        const sig = sheets.length + ':' + sheets.map(x => x.href || '').join('|').length;
+        if (pageCssCache && pageCssCache.sig === sig && now() - pageCssCache.at < 5 * 60 * 1000) return pageCssCache;
+        const parts = [];
+        const links = [];
+        const URL_RE = /url\(\s*(['"]?)(?!data:|blob:|https?:|#|\/\/)([^'")]+)\1\s*\)/gi;
+        for (const sh of sheets) {
+            const owner = sh.ownerNode;
+            if (owner && owner.id === 'custom-style') continue;
+            if (owner && owner.closest && owner.closest('#themevault-host')) continue;
+            let rules;
+            try { rules = sh.cssRules; } catch { rules = null; }
+            if (!rules) { if (sh.href) links.push(sh.href); continue; }
+            const base = sh.href || W.location.href;
+            let text = '';
+            for (const r of rules) text += r.cssText + '\n';
+            // Relative url() inside a CSS file is relative to that file, not to the preview.
+            text = text.replace(URL_RE, (m, q, u) => {
+                try { return `url("${new URL(u, base).href}")`; } catch { return m; }
+            });
+            parts.push(text);
+        }
+        pageCssCache = { sig, at: now(), css: parts.join('\n'), links };
+        return pageCssCache;
+    }
+
     function fillPreview(doc, theme) {
-        // 1) Same stylesheets as the live page
-        for (const link of D.querySelectorAll('link[rel~="stylesheet"]')) {
-            if (!link.href) continue;
+        // 1) Same styles as the live page (as text: no network requests)
+        const pcss = pageCss();
+        for (const href of pcss.links) {
             const l = doc.createElement('link');
             l.rel = 'stylesheet';
-            l.href = link.href;
+            l.href = href;
             doc.head.appendChild(l);
         }
-        for (const st of D.querySelectorAll('head style')) {
-            if (st.id === 'custom-style') continue;
-            const s = doc.createElement('style');
-            s.textContent = st.textContent;
-            doc.head.appendChild(s);
-        }
+        const base = doc.createElement('style');
+        base.textContent = pcss.css;
+        doc.head.appendChild(base);
         // 2) Theme variables (missing keys keep the current values, like SillyTavern does)
         const root = doc.documentElement;
         root.setAttribute('style', D.documentElement.getAttribute('style') || '');
@@ -1700,7 +2194,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); }
 .chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: var(--panel2);
   border: 1px solid var(--border); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.chip { min-height: 30px; }
-button.chip.on { background: var(--accent); color: var(--accent-t); border-color: var(--accent); }
+button.chip.on, button.sm.on { background: var(--accent); color: var(--accent-t); border-color: var(--accent); }
 .b-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, var(--border)); }
 .b-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, var(--border)); }
 .b-dng { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); }
@@ -1791,14 +2285,14 @@ details > summary { cursor: pointer; padding: 4px 0; }
                 if (e.key === 'Escape') {
                     const dlg = this.modal.querySelector('.dlg:last-of-type');
                     if (dlg && dlg.__close) dlg.__close();
-                    else if (!busy) this.close();
+                    else if (!busy || busyClosable) this.close();
                 }
             });
         },
         open(title, build) {
             this.ensure();
             this.modal.replaceChildren();
-            const closeBtn = h('button', { class: 'ic', title: '닫기', 'aria-label': '닫기', onclick: () => { if (!busy) this.close(); else toast('warning', '작업이 끝나면 닫을 수 있어요.'); } }, '✕');
+            const closeBtn = h('button', { class: 'ic', title: '닫기', 'aria-label': '닫기', onclick: () => { if (!busy || busyClosable) this.close(); else toast('warning', `"${busy}" 중이에요. 파일을 쓰는 중이라 끝나면 닫을 수 있어요.`); } }, '✕');
             this.busyEl = h('span', { class: 'prog' });
             const hd = h('div', { class: 'hd' }, h('h2', { text: title }), this.busyEl, closeBtn);
             this.modal.appendChild(hd);
@@ -1945,6 +2439,7 @@ details > summary { cursor: pointer; padding: 4px 0; }
         const actions = h('div', { class: 'row' },
             h('label', { class: 'chk' }, selBox, h('span', { class: 'small', text: '선택' })),
             h('button', { class: 'sm', onclick: () => openPreview(it) }, '👁 미리보기'),
+            h('button', { class: `sm${it.pinned ? ' on' : ''}`, 'data-lock': '', title: it.pinned ? '고정 해제' : '고정 (정리 도우미가 보관하지 않음)', 'aria-pressed': it.pinned ? 'true' : 'false', onclick: () => setPinned([it], !it.pinned) }, it.pinned ? '📌 고정됨' : '📌 고정'),
             it.archived
                 ? h('button', { class: 'sm', 'data-lock': '', onclick: () => doRestore([it.name]) }, '꺼내기')
                 : (it.isActive && !isCur ? h('button', { class: 'sm', 'data-lock': '', onclick: () => doArchive([it.name]) }, '보관') : null),
@@ -2006,10 +2501,14 @@ details > summary { cursor: pointer; padding: 4px 0; }
         const sel = Array.from(tv.selected).map(n => vault.items.get(n)).filter(Boolean);
         const canArchive = sel.filter(it => it.isActive && !it.archived).map(it => it.name);
         const canRestore = sel.filter(it => it.archived).map(it => it.name);
+        const unpinned = sel.filter(it => !it.pinned);
+        const pinned = sel.filter(it => it.pinned);
         tv.footEl.append(
             h('span', { class: 'small', text: `${tv.selected.size}개 선택` }),
             h('button', { class: 'sm pri', 'data-lock': '', disabled: !canArchive.length, onclick: () => doArchive(canArchive) }, `보관 ${canArchive.length}`),
             h('button', { class: 'sm', 'data-lock': '', disabled: !canRestore.length, onclick: () => doRestore(canRestore) }, `꺼내기 ${canRestore.length}`),
+            h('button', { class: 'sm', 'data-lock': '', disabled: !unpinned.length, onclick: () => setPinned(unpinned, true) }, `📌 고정 ${unpinned.length}`),
+            h('button', { class: 'sm', 'data-lock': '', disabled: !pinned.length, onclick: () => setPinned(pinned, false) }, `고정 해제 ${pinned.length}`),
             h('button', { class: 'sm', 'data-lock': '', onclick: () => bulkTag(sel) }, '태그 추가'),
             h('button', { class: 'sm', onclick: () => { tv.selected.clear(); renderList(); } }, '선택 해제'),
         );
@@ -2154,6 +2653,28 @@ details > summary { cursor: pointer; padding: 4px 0; }
         if (ok) renderList();
     }
 
+    async function setPinned(items, value) {
+        items = items.filter(it => it.pinned !== value);
+        if (!items.length) return;
+        for (const it of items) it.pinned = value;
+        renderList();
+        const ok = await exclusive('저장 중', async () => { await saveIndex(); return true; }).catch((e) => {
+            for (const it of items) it.pinned = !value;
+            toast('error', errText(e), '저장 실패');
+            return false;
+        });
+        renderList();
+        if (ok && items.length > 1) toast('success', `${items.length}개 ${value ? '고정' : '고정 해제'}`);
+    }
+
+    function selectAllVisible() {
+        const cur = currentThemeName();
+        const vis = itemsView().filter(it => it.name !== cur);
+        const allOn = vis.length && vis.every(it => tv.selected.has(it.name));
+        for (const it of vis) { if (allOn) tv.selected.delete(it.name); else tv.selected.add(it.name); }
+        renderList();
+    }
+
     async function bulkTag(sel) {
         const input = h('input', { type: 'text', placeholder: '추가할 태그 (쉼표로 여러 개)', style: { width: '100%' } });
         const v = await ui.dialog({ title: `${sel.length}개에 태그 추가`, body: input, buttons: [{ label: '취소', value: false }, { label: '추가', value: true, cls: 'pri' }] });
@@ -2177,25 +2698,55 @@ details > summary { cursor: pointer; padding: 4px 0; }
         renderList();
     }
 
+    // Themes read for preview, kept for a while so opening the same preview
+    // again is instant and does not hit the server.
+    const previewCache = new Map(); // key -> theme
+    function previewKey(it) {
+        return it.archived ? `a:${it.archive?.hash || ''}:${it.name}` : `t:${it.name}:${it.info?.hash || ''}`;
+    }
     async function getThemeForPreview(it) {
-        if (it.archived) return (await readArchive(it)).theme;
-        const data = await loadThemeData(false);
-        const t = data.get(it.name);
-        if (!t) throw new Error('테마 데이터를 찾지 못했어요');
-        return t;
+        const key = previewKey(it);
+        if (previewCache.has(key)) return previewCache.get(key);
+        let theme;
+        if (it.archived) {
+            theme = (await readArchive(it)).theme;
+        } else {
+            const data = await loadThemeData(false);
+            theme = data.get(it.name);
+            if (!theme) throw new Error('테마 데이터를 찾지 못했어요. "↻ 정보 갱신" 후 다시 시도해주세요.');
+        }
+        previewCache.set(key, theme);
+        while (previewCache.size > 24) previewCache.delete(previewCache.keys().next().value);
+        return theme;
+    }
+
+    function withTimeout(promise, ms, msg) {
+        let t;
+        return Promise.race([
+            promise,
+            new Promise((_, rej) => { t = setTimeout(() => rej(new Error(msg)), ms); }),
+        ]).finally(() => clearTimeout(t));
     }
 
     async function openPreview(it) {
         const s = settings();
-        let theme;
-        ui.progress('미리보기 준비 중…');
-        try { theme = await getThemeForPreview(it); }
-        catch (e) { toast('error', errText(e), '미리보기 실패'); ui.setBusy(busy); return; }
-        ui.setBusy(busy);
+        // The window opens at once; loading and errors show inside it, with
+        // a retry button, instead of a header label that could stay forever.
         const wrap = h('div', { class: 'pvwrap' });
+        const infoLine = h('div', { class: 'muted small' });
+        let theme = null;
+        let closed = false;
+        const showMsg = (text, retry) => {
+            wrap.replaceChildren(h('div', { class: 'empty', style: { color: '#ccc' } },
+                h('div', { text }),
+                retry ? h('button', { class: 'sm', style: { marginTop: '10px' }, onclick: retry }, '다시 시도') : null));
+        };
         const mount = () => {
+            if (!theme) return;
             wrap.replaceChildren();
-            const fr = createPreviewFrame(theme, { external: s.previewExternal, desktop: s.previewDesktop });
+            let fr;
+            try { fr = createPreviewFrame(theme, { external: s.previewExternal, desktop: s.previewDesktop }); }
+            catch (e) { showMsg(`미리보기를 그리지 못했어요: ${errText(e)}`, mount); return; }
             wrap.appendChild(fr);
             if (s.previewDesktop) {
                 const fit = () => {
@@ -2206,32 +2757,46 @@ details > summary { cursor: pointer; padding: 4px 0; }
                     fr.style.height = `${(wrap.clientHeight || 600) / sc}px`;
                 };
                 if (typeof W.ResizeObserver === 'function') {
-                    const ro = new W.ResizeObserver(() => { if (!wrap.isConnected) { ro.disconnect(); return; } fit(); });
+                    const ro = new W.ResizeObserver(() => { if (!wrap.isConnected || closed) { ro.disconnect(); return; } fit(); });
                     ro.observe(wrap);
                 } else {
                     setTimeout(fit, 50);
                 }
             }
         };
+        const load = async () => {
+            showMsg('미리보기 준비 중…');
+            try {
+                theme = await withTimeout(getThemeForPreview(it), 45000, '테마를 읽는 데 너무 오래 걸려요 (45초). 다시 시도해주세요.');
+            } catch (e) {
+                if (!closed) showMsg(`미리보기 실패: ${errText(e)}`, load);
+                return;
+            }
+            if (closed) return;
+            const info = it.info || themeInfo(theme);
+            const flags = [];
+            if (info.hasImport) flags.push('@import 사용 (외부 CSS를 불러옴)');
+            else if (info.hasExternal) flags.push('외부 이미지·폰트 사용');
+            if (info.dataUriBytes > 50000) flags.push(`CSS 안 이미지 ${fmtBytes(info.dataUriBytes)}`);
+            infoLine.textContent = `CSS ${fmtBytes(info.cssSize)} · 전체 ${fmtBytes(info.size)}${flags.length ? ' · ' + flags.join(' · ') : ''}`;
+            mount();
+        };
         const ext = h('input', { type: 'checkbox', checked: s.previewExternal, onchange: (e) => { s.previewExternal = e.target.checked; saveSettings(); mount(); } });
         const desk = h('input', { type: 'checkbox', checked: s.previewDesktop, onchange: (e) => { s.previewDesktop = e.target.checked; saveSettings(); mount(); } });
-        const info = it.info || themeInfo(theme);
-        const flags = [];
-        if (info.hasImport) flags.push('@import 사용 (외부 CSS를 불러옴)');
-        else if (info.hasExternal) flags.push('외부 이미지·폰트 사용');
-        if (info.dataUriBytes > 50000) flags.push(`CSS 안 이미지 ${fmtBytes(info.dataUriBytes)}`);
         const body = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
             h('div', { class: 'row' },
                 h('label', { class: 'chk' }, desk, h('span', { class: 'small', text: 'PC 화면 비율' })),
                 h('label', { class: 'chk', title: '끄면 테마가 외부 주소에서 불러오는 폰트·이미지를 막아요 (내 IP가 외부에 안 보임)' }, ext, h('span', { class: 'small', text: '외부 리소스 허용 (웹폰트 등)' }))),
             wrap,
-            h('div', { class: 'muted small', text: `CSS ${fmtBytes(info.cssSize)} · 전체 ${fmtBytes(info.size)}${flags.length ? ' · ' + flags.join(' · ') : ''}` }),
-            h('div', { class: 'muted small', text: '미리보기는 지금 화면의 스타일 + 이 테마의 색·CSS로 그린 모형이에요. 스크립트는 실행되지 않아요. 정확한 모습은 "실제 화면에 적용해보기"로 확인하세요.' }));
+            infoLine,
+            h('div', { class: 'muted small', text: '미리보기는 지금 화면의 스타일 + 이 테마의 색·CSS로 그린 모형이에요. 스크립트는 실행되지 않아요.' }));
         const buttons = [{ label: '닫기', value: 'close' }];
         if (it.isActive && it.name !== currentThemeName()) buttons.push({ label: '실제 화면에 적용해보기', value: 'try', cls: 'pri' });
         if (it.archived) buttons.push({ label: '꺼내기', value: 'restore', cls: 'pri' });
-        mount();
-        const v = await ui.dialog({ title: `미리보기: ${it.alias || it.name}`, body, buttons, wide: true });
+        const dlg = ui.dialog({ title: `미리보기: ${it.alias || it.name}`, body, buttons, wide: true });
+        load();
+        const v = await dlg;
+        closed = true;
         if (v === 'try') tryLive(it.name);
         if (v === 'restore') doRestore([it.name]);
     }
@@ -2375,6 +2940,7 @@ details > summary { cursor: pointer; padding: 4px 0; }
             tv.tagsEl = h('div', { class: 'chips', style: { flex: '1 1 100%', maxHeight: '76px', overflow: 'auto' } });
             const bar = h('div', { class: 'bar' },
                 search, filter, sort,
+                h('button', { class: 'sm', onclick: selectAllVisible, title: '지금 보이는 테마를 전부 선택하거나, 전부 선택돼 있으면 해제해요' }, '☑ 보이는 것 전체 선택'),
                 h('button', { class: 'sm', 'data-lock': '', onclick: cleanupHelper }, '🧹 정리 도우미'),
                 h('button', { class: 'sm', 'data-lock': '', onclick: refreshInfo, title: '테마 색상·용량 정보를 서버에서 다시 읽어요 (몇 초)' }, '↻ 정보 갱신'),
                 h('button', { class: 'sm', onclick: backupDialog }, '💾 백업·설정'),
@@ -2384,25 +2950,33 @@ details > summary { cursor: pointer; padding: 4px 0; }
             tv.footEl = h('div', { class: 'ft' });
             modal.append(bar, h('div', { class: 'body' }, tv.listEl), tv.footEl);
         });
+        // Opening only reads. It writes the index back only when something
+        // really changed (new themes, new color/size info), not on every open.
+        const s = settings();
         try {
             await exclusive('보관함 여는 중', async () => {
-                const prevOpened = vault.lastOpenedAt;
                 await loadIndex();
-                syncVaultWithThemes();
+                const prevOpened = Math.max(vault.lastOpenedAt, s.lastOpenedAt || 0);
+                vault.lastOpenedAt = prevOpened;
+                let dirty = syncVaultWithThemes() > 0;
                 tv.refs = findThemeReferences(Array.from(vault.items.keys()));
-                const needInfo = Array.from(vault.items.values()).some(it => it.isActive && !it.info);
-                renderList();
-                if (needInfo) {
-                    ui.progress('처음 여는 테마 정보를 읽는 중… (몇 초)');
-                    const data = await loadThemeData(true);
-                    updateInfoFromData(data);
-                }
-                // isNew is computed against the previous open time
-                vault.lastOpenedAt = now();
-                syncVaultWithThemes();
                 for (const it of vault.items.values()) it.isNew = it.isActive && prevOpened > 0 && it.firstSeen > prevOpened;
-                await saveIndex();
-            });
+                renderList();
+                const needInfo = Array.from(vault.items.values()).some(it => it.isActive && !it.info);
+                if (needInfo) {
+                    ui.progress('새 테마의 색·용량 정보를 읽는 중… (닫아도 돼요)');
+                    const data = await loadThemeData(false);
+                    if (updateInfoFromData(data)) dirty = true;
+                    renderList();
+                }
+                s.lastOpenedAt = now();
+                saveSettings();
+                if (dirty) {
+                    vault.lastOpenedAt = s.lastOpenedAt;
+                    ui.progress('보관함 목록 저장 중…');
+                    await saveIndex();
+                }
+            }, { closable: true });
         } catch (e) {
             toast('error', errText(e), '보관함 열기 실패');
             if (tv.listEl) tv.listEl.replaceChildren(h('div', { class: 'empty', text: `열기 실패: ${errText(e)}` }));
@@ -2419,6 +2993,7 @@ details > summary { cursor: pointer; padding: 4px 0; }
         quick: null,
         precise: [],
         ai: new Map(),
+        selected: new Set(),
         tab: 'summary',
         bodyEl: null,
         tabsEl: null,
@@ -2447,8 +3022,9 @@ details > summary { cursor: pointer; padding: 4px 0; }
             ['content', `내용 겹침 ${q ? q.contentPairs.length : ''}`],
             ['regex', `정규식 ${q ? q.regex.length + q.regexGlobalDup.length : ''}`],
             ['scripts', `스크립트 ${q ? q.scriptsDup.length : ''}`],
-            ['size', '용량'],
+            ['size', '목록·정리'],
             ['precise', `정밀 점검${pc.precise.length ? ' ' + pc.precise.length : ''}`],
+            ['vault', `📦 보관된 프리셋${vault.loaded && vault.presets.length ? ' ' + vault.presets.length : ''}`],
         ];
         pc.tabsEl.replaceChildren(...tabs.map(([k, l]) => h('button', { class: `sm${pc.tab === k ? ' on' : ''}`, onclick: () => { pc.tab = k; pcTabs(); pcRender(); } }, l)));
     }
@@ -2457,10 +3033,11 @@ details > summary { cursor: pointer; padding: 4px 0; }
         const b = pc.bodyEl;
         b.replaceChildren();
         const q = pc.quick;
+        if (pc.tab === 'vault') return renderPresetVault(b);
         if (!q) {
             b.appendChild(h('div', { class: 'empty' },
                 h('p', { text: '평소에는 아무것도 하지 않아요. 원할 때 "빠른 점검"을 눌러주세요.' }),
-                h('p', { class: 'small', text: '점검은 읽기만 해요. 프리셋을 바꾸거나 지우지 않아요.' })));
+                h('p', { class: 'small', text: '점검은 읽기만 해요. 보관·삭제·합치기·정규식 정리는 버튼을 누르고 확인한 뒤에만 해요.' })));
             return;
         }
         const t = pc.tab;
@@ -2486,9 +3063,17 @@ details > summary { cursor: pointer; padding: 4px 0; }
                     h('div', { class: 'card' }, h('span', { class: 'small muted', text: '중복 프롬프트 블록 무게' }), h('b', { text: fmtBytes(dupBytes) })),
                     h('div', { class: 'card' }, h('span', { class: 'small muted', text: '중복 정규식/스크립트 무게' }), h('b', { text: fmtBytes(regexDupBytes + scriptDupBytes) }))),
                 h('div', { class: 'sec' }, h('h3', { text: '눈여겨볼 것' }),
-                    q.exact.length ? h('div', { class: 'item' }, `완전히 같은 프리셋 묶음 ${q.exact.length}개: 묶음마다 하나만 남겨도 내용 손실이 없어요.`) : null,
+                    q.exact.length ? h('div', { class: 'item' },
+                        h('div', { text: `완전히 같은 프리셋 묶음 ${q.exact.length}개: 묶음마다 하나만 남겨도 내용 손실이 없어요.` }),
+                        h('div', { class: 'small muted', text: q.exact.map(g => g.join(' = ')).slice(0, 6).join(' / ') }),
+                        h('button', { class: 'sm pri', 'data-lock': '', style: { marginTop: '6px' }, onclick: () => {
+                            const cur = selectedPresetName();
+                            const extra = q.exact.flatMap(g => { const keep = g.includes(cur) ? cur : g[0]; return g.filter(n => n !== keep); });
+                            doPresetRemove(extra, 'archive');
+                        } }, '묶음마다 하나만 남기고 나머지 보관')) : null,
                     q.regexGlobalDup.length ? h('div', { class: 'item b-warn' }, `전역 정규식과 똑같은 정규식이 프리셋 안에도 ${q.regexGlobalDup.length}건 있어요. 프리셋 정규식이 허용된 프리셋에서는 두 번 적용될 수 있어요 (정규식 탭).`) : null,
                     q.regexConflicts.length ? h('div', { class: 'item' }, `찾는 패턴은 같은데 바꾸는 내용이 다른 정규식 ${q.regexConflicts.length}건 (정규식 탭).`) : null,
+                    q.regex.some(g => g.plan?.safe || g.withinDup.length) ? h('div', { class: 'item' }, `동작을 바꾸지 않고 정리할 수 있는 정규식 ${q.regex.filter(g => g.plan?.safe || g.withinDup.length).length}건이 있어요 (정규식 탭).`) : null,
                     h('div', { class: 'item' }, `비슷한 프리셋 쌍은 "정밀 점검" 탭에서 실제 내용 차이를 비교할 수 있어요.`)));
             return;
         }
@@ -2496,7 +3081,10 @@ details > summary { cursor: pointer; padding: 4px 0; }
             b.appendChild(h('div', { class: 'sec' }, h('h3', { text: `같은 이름 계열 (버전 표기만 다름) ${q.families.length}` }),
                 limit(q.families, 30, (f) => h('div', { class: 'item' },
                     h('div', { class: 'small muted', text: `기준 이름: ${f.base || '(비어 있음)'}` }),
-                    f.members.map((m, i) => h('div', { text: `${i === 0 ? '🆕 ' : '· '}${m.name}  (${m.versions.join(' ') || '버전 표기 없음'} · ${fmtBytes(m.size)})` }))))));
+                    f.members.map((m, i) => h('div', { text: `${i === 0 ? '🆕 ' : '· '}${m.name}  (${m.versions.join(' ') || '버전 표기 없음'} · ${fmtBytes(m.size)})` })),
+                    h('div', { class: 'row', style: { marginTop: '6px' } },
+                        f.members.length === 2 ? h('button', { class: 'sm', 'data-lock': '', onclick: () => doPresetMerge(f.members[0].name, f.members[1].name) }, '합치기…') : null,
+                        h('button', { class: 'sm', 'data-lock': '', onclick: () => { for (const m of f.members) pc.selected.add(m.name); pc.tab = 'size'; pcRedraw(); } }, '목록에서 골라 정리'))))));
             b.appendChild(h('div', { class: 'sec' }, h('h3', { text: `이름이 비슷한 쌍 (${settings().threshold}% 이상) ${q.namePairs.length}` }),
                 limit(q.namePairs, 40, (p) => h('div', { class: 'item' }, h('b', { text: `${(p.sim * 100).toFixed(0)}%` }), ` ${p.a}  ↔  ${p.b}`))));
             return;
@@ -2516,11 +3104,24 @@ details > summary { cursor: pointer; padding: 4px 0; }
                     h('p', { class: 'small muted', text: '"허용됨" 표시가 있는 프리셋은 프리셋 정규식이 실제로 실행돼요. 이 경우 같은 정규식이 전역과 프리셋에서 두 번 적용될 수 있어요.' }),
                     limit(q.regexGlobalDup, 40, (x) => h('div', { class: 'item' }, `${x.regex}  ·  ${x.preset}`, x.allowed ? h('span', { class: 'chip b-warn', text: '허용됨' }) : h('span', { class: 'chip', text: '허용 안 됨' })))));
             }
+            const safeJobs = [];
+            for (const g of q.regex) {
+                if (g.withinDup.length) safeJobs.push({ group: g, mode: 'within' });
+                if (g.plan?.safe) safeJobs.push({ group: g, mode: g.plan.mode });
+            }
             b.appendChild(h('div', { class: 'sec' }, h('h3', { text: `여러 프리셋에 똑같이 들어 있는 정규식 ${q.regex.length}` }),
+                h('p', { class: 'small muted', text: '내용(찾기·바꾸기·적용 위치·깊이)이 글자 하나까지 같은 것만 묶었어요. "✅ 그대로 통합 가능"은 옮기거나 지워도 실제 동작이 같은 경우예요. 정리 전 상태는 사본으로 남아 되돌릴 수 있어요.' }),
+                safeJobs.length ? h('button', { class: 'pri', 'data-lock': '', style: { marginBottom: '8px' }, onclick: () => doRegexTidy(safeJobs) }, `✅ 동작이 안 바뀌는 것 전부 정리 (${safeJobs.length}건)`) : null,
                 limit(q.regex, 30, (x) => h('details', { class: 'item' },
-                    h('summary', { text: `${x.name} · ${fmtBytes(x.bytes)} × ${x.count}개 프리셋${x.withinDup.length ? ' · 한 프리셋 안 중복 있음' : ''}` }),
+                    h('summary', null, x.plan?.safe ? h('span', { class: 'chip b-ok', text: '✅ 그대로 통합 가능' }) : x.plan?.mode === 'global' ? h('span', { class: 'chip b-warn', text: '⚠ 통합하면 동작이 바뀜' }) : null,
+                        ` ${x.name} · ${fmtBytes(x.bytes)} × ${x.count}개 프리셋${x.withinDup.length ? ' · 한 프리셋 안 중복 있음' : ''}`),
                     h('div', { class: 'small muted', text: x.presets.join(' · ') }),
-                    x.withinDup.length ? h('div', { class: 'small b-warn', text: `프리셋 안 중복: ${x.withinDup.join(', ')}` }) : null))));
+                    x.withinDup.length ? h('div', { class: 'small b-warn', text: `프리셋 안 중복: ${x.withinDup.join(', ')}` }) : null,
+                    x.plan ? h('div', { class: 'small', style: { marginTop: '4px' }, text: `💡 ${x.plan.why}` }) : null,
+                    h('div', { class: 'row', style: { marginTop: '6px' } },
+                        x.withinDup.length ? h('button', { class: 'sm', 'data-lock': '', onclick: () => doRegexTidy([{ group: x, mode: 'within' }]) }, '프리셋 안 중복만 정리') : null,
+                        x.plan?.mode === 'dropPreset' ? h('button', { class: 'sm pri', 'data-lock': '', onclick: () => doRegexTidy([{ group: x, mode: 'dropPreset' }]) }, '프리셋 쪽 사본 지우기') : null,
+                        x.plan?.mode === 'global' ? h('button', { class: `sm${x.plan.safe ? ' pri' : ''}`, 'data-lock': '', onclick: () => doRegexTidy([{ group: x, mode: 'global' }]) }, '전역 정규식으로 통합') : null)))));
             if (q.regexConflicts.length) {
                 b.appendChild(h('div', { class: 'sec' }, h('h3', { text: '찾는 패턴은 같은데 바꾸는 내용이 다른 정규식' }),
                     limit(q.regexConflicts, 30, (x) => h('div', { class: 'item' }, `${x.variants}가지 버전: ${x.names.join(' / ')}`))));
@@ -2534,14 +3135,7 @@ details > summary { cursor: pointer; padding: 4px 0; }
                 h('div', { class: 'small muted', text: x.presets.join(' · ') }))));
             return;
         }
-        if (t === 'size') {
-            b.appendChild(h('p', { class: 'small muted', text: '막대: 파랑=프롬프트, 주황=정규식, 보라=스크립트, 회색=기타. "꺼진 프롬프트"는 프롬프트 순서에서 꺼져 있는데 용량만 차지하는 부분이에요.' }));
-            b.appendChild(limit(q.sizes, 40, (x) => h('div', { class: 'item' },
-                h('div', { class: 'row' }, h('b', { text: fmtBytes(x.size) }), h('span', { text: x.name }), x.selected ? h('span', { class: 'chip b-ok', text: '사용 중' }) : null),
-                sizeMeter(x.parts, x.size),
-                h('div', { class: 'small muted', text: `프롬프트 ${fmtBytes(x.parts.prompts)} · 정규식 ${fmtBytes(x.parts.regex)} · 스크립트 ${fmtBytes(x.parts.scripts)} · 꺼진 프롬프트 ${fmtBytes(x.disabledBytes)}` }))));
-            return;
-        }
+        if (t === 'size') return renderPresetList(b, q);
         if (t === 'precise') return renderPrecise(b);
     }
 
@@ -2621,6 +3215,10 @@ details > summary { cursor: pointer; padding: 4px 0; }
         return h('details', { class: 'item' },
             h('summary', null, h('span', { class: `chip ${cls}`, text: `${(c.contentSim * 100).toFixed(0)}% · ${c.verdict}` }), ` ${c.a}  ↔  ${c.b}`),
             h('div', { class: 'small', style: { marginTop: '6px' }, text: `💡 ${c.advice}` }),
+            h('div', { class: 'row', style: { marginTop: '6px' } },
+                h('button', { class: 'sm pri', 'data-lock': '', onclick: () => doPresetMerge(c.a, c.b) }, '합치기…'),
+                h('button', { class: 'sm', 'data-lock': '', onclick: () => doPresetRemove([c.a], 'archive') }, `A 보관`),
+                h('button', { class: 'sm', 'data-lock': '', onclick: () => doPresetRemove([c.b], 'archive') }, `B 보관`)),
             ai ? h('div', { class: 'item small', style: { marginTop: '6px' } },
                 h('b', { text: '🤖 AI 판단 (참고용): ' }),
                 ai.error ? h('span', { class: 'b-dng', text: ai.error })
@@ -2745,6 +3343,235 @@ details > summary { cursor: pointer; padding: 4px 0; }
         return box;
     }
 
+    // ---- preset actions (screen) ----
+    async function rerunQuickCheck() {
+        const s = settings();
+        ui.progress('점검 결과 다시 계산 중…');
+        pc.presets = await analyzePresets(s.nameMode, (m) => ui.progress(m));
+        pc.quick = quickCheck(pc.presets, s.threshold);
+        const names = new Set(pc.presets.map(p => p.name));
+        pc.precise = pc.precise.filter(c => names.has(c.a) && names.has(c.b));
+        for (const n of Array.from(pc.selected)) if (!names.has(n)) pc.selected.delete(n);
+    }
+    function pcRedraw() { pcTabs(); pcRender(); }
+
+    async function doPresetRemove(names, how) {
+        const cur = selectedPresetName();
+        names = names.filter(n => n !== cur);
+        if (!names.length) { toast('info', '지금 사용 중인 프리셋은 보관하거나 지울 수 없어요.'); return; }
+        const s = settings();
+        let keepCopy = true;
+        if (how === 'archive') {
+            const ok = await ui.confirm('프리셋 보관', h('div', null,
+                h('p', { text: `${names.length}개 프리셋을 보관할게요.` }),
+                h('ul', { class: 'small' },
+                    h('li', { text: '압축 사본 저장 → 다시 읽어서 원본과 똑같은지 확인 → 보관함 목록 저장 → 그다음에만 프리셋 목록에서 삭제' }),
+                    h('li', { text: '"📦 보관된 프리셋" 탭에서 언제든 꺼낼 수 있어요. 정규식 허용 상태도 같이 되돌려요.' })),
+                h('div', { class: 'small muted', text: names.slice(0, 12).join(' · ') + (names.length > 12 ? ' …' : '') })), '보관하기');
+            if (!ok) return;
+        } else {
+            const keep = h('input', { type: 'checkbox', checked: s.presetDeleteKeepCopy });
+            const ok = await ui.confirm('프리셋 삭제', h('div', null,
+                h('p', { class: 'b-dng', text: `${names.length}개 프리셋을 프리셋 목록에서 지울게요.` }),
+                h('div', { class: 'small muted', text: names.slice(0, 12).join(' · ') + (names.length > 12 ? ' …' : '') }),
+                h('label', { class: 'chk', style: { marginTop: '10px' } }, keep, h('span', { text: '삭제 전 사본 남기기 (보관된 프리셋 탭에 "삭제 전 사본"으로 남아요)' }))), '삭제', true);
+            if (!ok) return;
+            keepCopy = keep.checked;
+            s.presetDeleteKeepCopy = keepCopy;
+            saveSettings();
+        }
+        let r;
+        try {
+            r = await exclusive(how === 'archive' ? '프리셋 보관 중' : '프리셋 삭제 중', async () => {
+                const res = await removePresets(names, { kind: how === 'archive' ? 'archived' : 'snapshot', keepCopy, note: how === 'archive' ? '' : '삭제 전 사본' }, (m) => ui.progress(m));
+                await rerunQuickCheck();
+                return res;
+            });
+        } catch (e) { toast('error', errText(e), '프리셋 정리 중단'); pcRedraw(); return; }
+        if (!r) return;
+        pcRedraw();
+        await ui.dialog({ title: how === 'archive' ? '보관 결과' : '삭제 결과', body: resultBody([`${how === 'archive' ? '보관' : '삭제'} 완료 ${r.done.length}개`], r.failed, r.skipped), buttons: [{ label: '확인', value: true, cls: 'pri' }] });
+    }
+
+    async function doPresetMerge(a, b) {
+        if (!presetExists(a) || !presetExists(b)) { toast('error', '프리셋을 찾지 못했어요. 다시 점검해주세요.'); return; }
+        const cur = selectedPresetName();
+        const keepSel = h('select', null, [a, b].map(n => h('option', { value: n, text: `남길 것: ${n}${n === cur ? ' (사용 중)' : ''}` })));
+        keepSel.value = b === cur ? b : a;
+        const addPrompts = h('input', { type: 'checkbox', checked: true });
+        const addRegex = h('input', { type: 'checkbox', checked: true });
+        const otherSel = h('select', null, [['archive', '다른 쪽은 보관 (추천)'], ['delete', '다른 쪽은 삭제'], ['keep', '다른 쪽은 그대로 두기']].map(([v, l]) => h('option', { value: v, text: l })));
+        const preview = h('div', { class: 'small muted' });
+        const calc = () => {
+            const keep = keepSel.value, other = keep === a ? b : a;
+            const K = presetSlot(keep)?.preset, O = presetSlot(other)?.preset;
+            if (!K || !O) return;
+            const kh = new Set((K.prompts || []).map(p => hashStr(normalizeContent(p?.content))));
+            const np = (O.prompts || []).filter(p => p && !p.marker && normalizeContent(p.content) && !kh.has(hashStr(normalizeContent(p.content)))).length;
+            const kk = new Set((K.extensions?.regex_scripts || []).filter(Boolean).map(regexKey));
+            const nr = (O.extensions?.regex_scripts || []).filter(r => r && !kk.has(regexKey(r))).length;
+            preview.textContent = `"${other}"에만 있는 프롬프트 ${np}개, 정규식 ${nr}개${keep === cur && (np || nr) ? ' · 사용 중인 프리셋에 더하면 저장 후 다시 불러와요 (저장 안 한 설정 변경은 사라져요)' : ''}`;
+            if (other === cur && otherSel.value !== 'keep') otherSel.value = 'keep';
+        };
+        keepSel.addEventListener('change', calc);
+        otherSel.addEventListener('change', calc);
+        calc();
+        const body = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            keepSel,
+            h('label', { class: 'chk' }, addPrompts, h('span', { text: '다른 쪽에만 있는 프롬프트를 남길 쪽에 추가 (꺼진 상태로 맨 뒤에)' })),
+            h('label', { class: 'chk' }, addRegex, h('span', { text: '다른 쪽에만 있는 정규식을 남길 쪽에 추가' })),
+            otherSel,
+            preview,
+            h('p', { class: 'small muted', text: '남길 쪽을 바꾸기 전에 원래 상태 사본을 "보관된 프리셋" 탭에 남겨요. 샘플러 설정값은 남길 쪽 것을 그대로 써요. Tavern Helper 스크립트는 합치지 않아요.' }));
+        const v = await ui.dialog({ title: '프리셋 합치기', body, buttons: [{ label: '취소', value: false }, { label: '합치기', value: true, cls: 'pri' }] });
+        if (!v) return;
+        const keep = keepSel.value, other = keep === a ? b : a;
+        if (other === cur && otherSel.value !== 'keep') { toast('warning', '사용 중인 프리셋은 보관·삭제하지 않아요. 남길 쪽을 사용 중인 프리셋으로 고르세요.'); return; }
+        let r;
+        try {
+            r = await exclusive('프리셋 합치는 중', async () => {
+                const res = await mergePresets(keep, other, { prompts: addPrompts.checked, regex: addRegex.checked, other: otherSel.value }, (m) => ui.progress(m));
+                await rerunQuickCheck();
+                return res;
+            });
+        } catch (e) { toast('error', errText(e), '합치기 중단'); pcRedraw(); return; }
+        if (!r) return;
+        pcRedraw();
+        const lines = [`"${keep}"에 프롬프트 ${r.addedPrompts}개, 정규식 ${r.addedRegex}개를 더했어요.`];
+        if (r.other) lines.push(r.other.done.length ? `"${other}"는 ${otherSel.value === 'archive' ? '보관' : '삭제'}했어요.` : `"${other}"는 그대로예요.`);
+        await ui.dialog({ title: '합치기 결과', body: resultBody(lines, r.other?.failed, r.other?.skipped), buttons: [{ label: '확인', value: true, cls: 'pri' }] });
+    }
+
+    async function doRegexTidy(jobs) {
+        jobs = jobs.filter(j => j.mode && j.mode !== 'none');
+        if (!jobs.length) { toast('info', '정리할 정규식이 없어요.'); return; }
+        const label = { within: '프리셋 안 중복 사본 제거', dropPreset: '프리셋 쪽 사본 제거 (전역에 있음)', global: '전역으로 옮기기' };
+        const unsafe = jobs.filter(j => j.mode === 'global' && !j.group.plan?.safe);
+        const ok = await ui.confirm('정규식 정리', h('div', null,
+            h('p', { text: `${jobs.length}건을 정리할게요. 바꾸기 전 정규식 상태를 "보관된 프리셋" 탭에 사본으로 남겨서 되돌릴 수 있어요.` }),
+            h('div', { class: 'small' }, jobs.slice(0, 20).map(j => h('div', { text: `· ${j.group.name}: ${label[j.mode]}` }))),
+            unsafe.length ? h('p', { class: 'b-warn small', text: `⚠ ${unsafe.length}건은 동작이 달라질 수 있어요: ${unsafe.map(j => j.group.plan.why).slice(0, 3).join(' ')}` }) : null,
+            h('p', { class: 'small muted', text: '정규식 창 목록은 새로고침하면 바뀐 대로 보여요.' })), '정리하기', unsafe.length > 0);
+        if (!ok) return;
+        let r;
+        try {
+            r = await exclusive('정규식 정리 중', async () => {
+                const res = await tidyRegex(jobs, (m) => ui.progress(m));
+                await rerunQuickCheck();
+                return res;
+            });
+        } catch (e) { toast('error', errText(e), '정규식 정리 중단'); pcRedraw(); return; }
+        if (!r) return;
+        pcRedraw();
+        toast('success', `프리셋 ${r.presets}개에서 사본 ${r.removed}개 정리, 전역에 ${r.moved}개 추가`, '정규식 정리 완료');
+    }
+
+    async function doPresetRestore(entries) {
+        if (!entries.length) return;
+        let applyAll = null;
+        const onConflict = async (name) => {
+            if (applyAll) return applyAll;
+            const all = h('input', { type: 'checkbox' });
+            const v = await ui.dialog({
+                title: '같은 이름의 프리셋이 있어요',
+                body: h('div', null, h('p', { text: `"${name}" 프리셋이 이미 있어요.` }), h('label', { class: 'chk' }, all, h('span', { text: '남은 것에도 똑같이 적용' }))),
+                buttons: [{ label: '건너뛰기', value: 'skip' }, { label: '새 이름으로 꺼내기', value: 'rename', cls: 'pri' }, { label: '덮어쓰기', value: 'overwrite', cls: 'dng' }],
+            });
+            const c = v || 'skip';
+            if (all.checked) applyAll = c;
+            return c;
+        };
+        let r;
+        try {
+            r = await exclusive('프리셋 꺼내는 중', async () => {
+                const res = await restorePresetCopies(entries, (m) => ui.progress(m), onConflict);
+                if (pc.quick) await rerunQuickCheck();
+                return res;
+            });
+        } catch (e) { toast('error', errText(e), '꺼내기 중단'); pcRedraw(); return; }
+        if (!r) return;
+        pcRedraw();
+        await ui.dialog({ title: '꺼내기 결과', body: resultBody([`꺼냄 ${r.restored.length}건${r.restored.length ? `: ${r.restored.slice(0, 10).join(', ')}` : ''}`, '덮어쓴 프리셋은 다시 선택하면 바뀐 내용이 보여요.'], r.failed), buttons: [{ label: '확인', value: true, cls: 'pri' }] });
+    }
+
+    async function doPresetForget(entries) {
+        if (!entries.length) return;
+        if (!await ui.confirm('보관 사본 영구 삭제', `${entries.length}개 사본 파일을 지울게요. 지우면 되돌릴 수 없어요.`, '영구 삭제', true)) return;
+        const n = await exclusive('사본 지우는 중', () => forgetPresetCopies(entries)).catch(e => { toast('error', errText(e)); return null; });
+        if (n !== null && n !== undefined) toast('success', `${n}개 지웠어요`);
+        pcRedraw();
+    }
+
+    function renderPresetVault(b) {
+        const kindLabel = { archived: '📦 보관됨', snapshot: '사본', regex: '정규식 정리 전' };
+        const draw = () => {
+            pcTabs();
+            const list = [...vault.presets].sort((x, y) => y.at - x.at);
+            const checks = new Map();
+            const foot = h('div', { class: 'row' });
+            const updateFoot = () => {
+                const sel = list.filter(e => checks.get(e.id)?.checked);
+                foot.replaceChildren(
+                    h('span', { class: 'small', text: `${sel.length}개 선택` }),
+                    h('button', { class: 'sm pri', 'data-lock': '', disabled: !sel.length, onclick: () => doPresetRestore(sel) }, '꺼내기'),
+                    h('button', { class: 'sm dng', 'data-lock': '', disabled: !sel.length, onclick: () => doPresetForget(sel) }, '영구 삭제'));
+                ui.setBusy(busy);
+            };
+            b.replaceChildren(
+                h('p', { class: 'small muted', text: '보관한 프리셋, 삭제·합치기 전 사본, 정규식 정리 전 사본이에요. 꺼내면 프리셋 목록으로 돌아가요 (사용 중인 프리셋은 바뀌지 않아요).' }),
+                ...(list.length ? [] : [h('div', { class: 'empty', text: '보관된 프리셋이 없어요.' })]),
+                ...list.map(e => {
+                    const cb = h('input', { type: 'checkbox', onchange: updateFoot });
+                    checks.set(e.id, cb);
+                    return h('label', { class: 'item chk', style: { display: 'flex', alignItems: 'flex-start' } }, cb,
+                        h('div', null,
+                            h('div', null, h('span', { class: `chip${e.kind === 'archived' ? ' b-acc' : ''}`, text: kindLabel[e.kind] || e.kind }), ` ${e.name}`),
+                            h('div', { class: 'small muted', text: `${fmtBytes(e.rawSize)} (파일 ${fmtBytes(e.fileSize)}) · ${new Date(e.at).toLocaleString()}${e.allowedRegex ? ' · 정규식 허용됨' : ''}${e.note ? ` · ${e.note}` : ''}` })));
+                }),
+                foot);
+            updateFoot();
+        };
+        b.replaceChildren(h('div', { class: 'empty', text: '보관함 목록 읽는 중…' }));
+        (vault.loaded ? Promise.resolve() : loadIndex().then(() => syncVaultWithThemes()))
+            .then(draw)
+            .catch(e => b.replaceChildren(h('div', { class: 'empty', text: `보관함을 읽지 못했어요: ${errText(e)}` })));
+    }
+
+    function renderPresetList(b, q) {
+        const cur = selectedPresetName();
+        b.appendChild(h('p', { class: 'small muted', text: '막대: 파랑=프롬프트, 주황=정규식, 보라=스크립트, 회색=기타. "꺼진 프롬프트"는 프롬프트 순서에서 꺼져 있는데 용량만 차지하는 부분이에요. 골라서 보관·삭제하거나, 두 개를 골라 합칠 수 있어요.' }));
+        const foot = h('div', { class: 'row', style: { position: 'sticky', bottom: '0', background: 'var(--bg)', padding: '6px 0' } });
+        const updateFoot = () => {
+            const sel = Array.from(pc.selected).filter(n => n !== cur);
+            foot.replaceChildren(
+                h('span', { class: 'small', text: `${sel.length}개 선택` }),
+                h('button', { class: 'sm pri', 'data-lock': '', disabled: !sel.length, onclick: () => doPresetRemove(sel, 'archive') }, `보관 ${sel.length}`),
+                h('button', { class: 'sm dng', 'data-lock': '', disabled: !sel.length, onclick: () => doPresetRemove(sel, 'delete') }, `삭제 ${sel.length}`),
+                h('button', { class: 'sm', 'data-lock': '', disabled: pc.selected.size !== 2, title: '두 개를 고르면 합칠 수 있어요', onclick: () => { const [x, y] = Array.from(pc.selected); doPresetMerge(x, y); } }, '합치기 (2개)'),
+                ...(pc.selected.size ? [h('button', { class: 'sm', onclick: () => { pc.selected.clear(); pcRender(); } }, '선택 해제')] : []));
+            ui.setBusy(busy);
+        };
+        const rows = q.sizes.map((x) => {
+            const cb = h('input', { type: 'checkbox', checked: pc.selected.has(x.name), onchange: (e) => { if (e.target.checked) pc.selected.add(x.name); else pc.selected.delete(x.name); updateFoot(); } });
+            return h('div', { class: 'item' },
+                h('div', { class: 'row' }, h('label', { class: 'chk' }, cb), h('b', { text: fmtBytes(x.size) }), h('span', { text: x.name }), x.name === cur ? h('span', { class: 'chip b-ok', text: '사용 중' }) : null),
+                sizeMeter(x.parts, x.size),
+                h('div', { class: 'small muted', text: `프롬프트 ${fmtBytes(x.parts.prompts)} · 정규식 ${fmtBytes(x.parts.regex)} · 스크립트 ${fmtBytes(x.parts.scripts)} · 꺼진 프롬프트 ${fmtBytes(x.disabledBytes)}` }),
+                x.name !== cur ? h('div', { class: 'row', style: { marginTop: '4px' } },
+                    h('button', { class: 'sm', 'data-lock': '', onclick: () => doPresetRemove([x.name], 'archive') }, '보관'),
+                    h('button', { class: 'sm dng', 'data-lock': '', onclick: () => doPresetRemove([x.name], 'delete') }, '삭제')) : null);
+        });
+        const box = h('div');
+        let shown = 40;
+        const drawRows = () => {
+            box.replaceChildren(...rows.slice(0, shown));
+            if (rows.length > shown) box.appendChild(h('button', { class: 'sm', onclick: () => { shown += 50; drawRows(); } }, `더 보기 (${rows.length - shown}개 남음)`));
+        };
+        drawRows();
+        b.append(box, foot);
+        updateFoot();
+    }
+
     function exportReport(kind) {
         const q = pc.quick;
         if (!q) return;
@@ -2835,7 +3662,7 @@ details > summary { cursor: pointer; padding: 4px 0; }
         ['K4', '이 확장의 창은 Shadow DOM 안에 있어서 테마 CSS가 창 모양을 바꾸지 못하고, 창 안의 키 입력은 SillyTavern 단축키로 전달되지 않아요.'],
         ['K5', '미리보기는 스크립트 실행이 막힌 iframe에서 그려지고, 기본 설정에서는 외부 주소의 폰트·이미지도 막혀요.'],
         ['K6', '이 확장은 시작할 때 서버 요청을 보내지 않아요. 창을 열 때만 일해요.'],
-        ['K7', '프리셋 점검은 읽기만 해요. 프리셋을 바꾸거나 지우지 않아요.'],
+        ['K7', '프리셋 점검 자체는 읽기만 해요. 보관·삭제·합치기·정규식 정리는 버튼과 확인을 거쳐야만 하고, 하기 전에 검증된 사본을 user/files에 남겨요 (보관된 프리셋 탭에서 되돌림).'],
         ['K8', '프리셋 안 정규식은 그 프리셋이 "허용" 목록에 있을 때만 실행돼요. 같은 정규식이 전역에도 있으면 두 번 적용될 수 있어요.'],
         ['K9', '테마를 보관하면 테마 목록에서 이름이 빠지므로, 다른 확장이 그 이름을 저장해 두었다면 그 확장은 테마를 찾지 못해요.'],
     ];
